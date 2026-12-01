@@ -1,32 +1,23 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc = include_str!("lib.md")]
-#[cfg(feature = "debug")]
 use chrono::Local;
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_channel::unbounded;
 use dns_lookup::lookup_host;
+use netring::BpfFilter;
+use netring::BpfFilterBuilder;
+use netring::Capture as NetringCapture;
+use netring::Injector;
 use pcapture::Capture;
 use pnet::datalink;
 use pnet::datalink::MacAddr;
-#[cfg(feature = "debug")]
-use pnet::packet::Packet;
 use pnet::packet::ethernet::EtherType;
 use pnet::packet::ethernet::EtherTypes;
-#[cfg(feature = "debug")]
-use pnet::packet::ethernet::EthernetPacket;
 use pnet::packet::ethernet::MutableEthernetPacket;
 use pnet::packet::ip::IpNextHeaderProtocols;
-#[cfg(feature = "debug")]
-use pnet::packet::ipv4::Ipv4Packet;
 use pnet::packet::ipv4::MutableIpv4Packet;
-#[cfg(feature = "debug")]
-use pnet::packet::ipv6::Ipv6Packet;
 use pnet::packet::ipv6::MutableIpv6Packet;
-#[cfg(feature = "debug")]
-use pnet::packet::tcp::TcpPacket;
-#[cfg(feature = "debug")]
-use pnet::packet::udp::UdpPacket;
 use pnet::transport::TransportChannelType::Layer3;
 use pnet::transport::TransportSender;
 use pnet::transport::transport_channel;
@@ -410,8 +401,6 @@ impl SendWindow {
                 self.window_size = self.window_size_history[self.window_size_history.len() - 1];
             }
 
-            #[cfg(feature = "debug")]
-            println!("now send window size: {}", self.window_size);
             self.reach_bandwidth_limited = true;
         }
 
@@ -521,142 +510,10 @@ impl<V> LoopStates<V> {
     }
 }
 
-#[cfg(feature = "debug")]
 fn get_ts() -> String {
     let now = Local::now();
     let ts = now.format("%H:%M:%S%.6f");
     ts.to_string()
-}
-
-/// debug code
-#[allow(dead_code)]
-#[cfg(feature = "debug")]
-fn debug_show_packet(ethernet_packet: &[u8], show_ether_type: Option<EtherType>) {
-    let ethernet_packet = match EthernetPacket::new(&ethernet_packet) {
-        Some(ethernet_packet) => ethernet_packet,
-        None => return,
-    };
-    let ether_type = ethernet_packet.get_ethertype();
-    let show_flag = match show_ether_type {
-        Some(t) => {
-            if t == ether_type {
-                true
-            } else {
-                false
-            }
-        }
-        None => true,
-    };
-
-    let ts = get_ts();
-
-    if show_flag {
-        match ether_type {
-            EtherTypes::Ipv4 => {
-                let ipv4_packet = match Ipv4Packet::new(ethernet_packet.payload()) {
-                    Some(i) => i,
-                    None => return,
-                };
-                let ip_payload = ipv4_packet.payload();
-                match ipv4_packet.get_next_level_protocol() {
-                    IpNextHeaderProtocols::Tcp => {
-                        let tcp_packet = match TcpPacket::new(ip_payload) {
-                            Some(tcp_packet) => tcp_packet,
-                            None => return,
-                        };
-                        println!(
-                            "{} [PACKET] {}, {}:{} -> {}:{}, len {}",
-                            ts,
-                            ether_type.to_string().to_lowercase(),
-                            ipv4_packet.get_source(),
-                            tcp_packet.get_source(),
-                            ipv4_packet.get_destination(),
-                            tcp_packet.get_destination(),
-                            ethernet_packet.packet().len(),
-                        );
-                    }
-                    IpNextHeaderProtocols::Udp => {
-                        let udp_packet = match UdpPacket::new(ip_payload) {
-                            Some(udp_packet) => udp_packet,
-                            None => return,
-                        };
-                        println!(
-                            "{} [PACKET] {}, {}:{} -> {}:{}, len {}",
-                            ts,
-                            ether_type.to_string().to_lowercase(),
-                            ipv4_packet.get_source(),
-                            udp_packet.get_source(),
-                            ipv4_packet.get_destination(),
-                            udp_packet.get_destination(),
-                            ethernet_packet.packet().len(),
-                        );
-                    }
-                    _ => return,
-                }
-            }
-            EtherTypes::Ipv6 => {
-                let ipv6_packet = match Ipv6Packet::new(ethernet_packet.payload()) {
-                    Some(i) => i,
-                    None => return,
-                };
-                let ip_payload = ipv6_packet.payload();
-                match ipv6_packet.get_next_header() {
-                    IpNextHeaderProtocols::Tcp => {
-                        let tcp_packet = match TcpPacket::new(ip_payload) {
-                            Some(tcp_packet) => tcp_packet,
-                            None => return,
-                        };
-                        println!(
-                            "{} [PACKET] {}, {}:{} -> {}:{}, len {}",
-                            ts,
-                            ether_type.to_string().to_lowercase(),
-                            ipv6_packet.get_source(),
-                            tcp_packet.get_source(),
-                            ipv6_packet.get_destination(),
-                            tcp_packet.get_destination(),
-                            ethernet_packet.packet().len(),
-                        );
-                    }
-                    IpNextHeaderProtocols::Udp => {
-                        let udp_packet = match UdpPacket::new(ip_payload) {
-                            Some(udp_packet) => udp_packet,
-                            None => return,
-                        };
-                        println!(
-                            "{} [PACKET] {}, {}:{} -> {}:{}, len {}",
-                            ts,
-                            ether_type.to_string().to_lowercase(),
-                            ipv6_packet.get_source(),
-                            udp_packet.get_source(),
-                            ipv6_packet.get_destination(),
-                            udp_packet.get_destination(),
-                            ethernet_packet.packet().len(),
-                        );
-                    }
-                    _ => return,
-                }
-            }
-            EtherTypes::Arp => {
-                // only show arp packet with non-broadcast destination mac address
-                if ethernet_packet.get_destination() != MacAddr::broadcast() {
-                    println!(
-                        "{} [PACKET] {}, {} -> {}, len {}",
-                        ts,
-                        ether_type.to_string().to_lowercase(),
-                        ethernet_packet.get_source(),
-                        ethernet_packet.get_destination(),
-                        ethernet_packet.packet().len(),
-                    )
-                }
-            }
-            _ => println!(
-                "{} [PACKET] {}, len {}",
-                ts,
-                ether_type,
-                ethernet_packet.packet().len(),
-            ),
-        }
-    }
 }
 
 struct L2Sender {
@@ -680,6 +537,7 @@ struct SendPacketParam {
 }
 
 struct PistolStream {
+    l2_senders_fast: HashMap<String, Injector>,
     l2_senders: HashMap<String, L2Sender>,
     l3_senders: HashMap<String, L3Sender>,
     l2_receiver: Option<Receiver<Vec<Arc<[u8]>>>>,
@@ -692,6 +550,7 @@ struct PistolStream {
 impl PistolStream {
     fn new() -> Self {
         Self {
+            l2_senders_fast: HashMap::new(),
             l2_senders: HashMap::new(),
             l3_senders: HashMap::new(),
             l2_receiver: None,
@@ -700,6 +559,20 @@ impl PistolStream {
             l2_receiver_count: 0,
             send_interval: 800000,
         }
+    }
+    fn init_sender_layer2_fast(&mut self) -> Result<(), PistolError> {
+        for interface in datalink::interfaces() {
+            debug!("init l2 fast sender for interface: {}", interface.name);
+            let if_name = interface.name;
+            let inj = Injector::builder()
+                .interface(&if_name)
+                .tx_timestamps(true)
+                .qdisc_bypass(true)
+                .build()?;
+
+            self.l2_senders_fast.insert(if_name, inj);
+        }
+        Ok(())
     }
     fn init_sender_layer2(&mut self) -> Result<(), PistolError> {
         for interface in datalink::interfaces() {
@@ -754,6 +627,94 @@ impl PistolStream {
             self.l3_senders.insert(interface.name.clone(), l3_sender);
         }
         Ok(())
+    }
+    fn run_receiver_fast(
+        sender: Sender<Vec<Arc<[u8]>>>,
+        filter: Option<BpfFilter>,
+        if_name: &str,
+    ) -> Result<u64, PistolError> {
+        let (s, r) = unbounded::<()>();
+        let mut interface_count = 0;
+
+        let listen_ifs = if if_name == "all" {
+            let mut v = Vec::new();
+            for i in datalink::interfaces() {
+                v.push(i.name)
+            }
+            v
+        } else {
+            vec![if_name.to_string()]
+        };
+
+        for iname in listen_ifs {
+            interface_count += 1;
+            let sender = sender.clone();
+            let filter = filter.clone();
+            let s = s.clone();
+            thread::spawn(move || {
+                debug!("start fast receiver for if_name: {}", iname);
+                let mut cap = match NetringCapture::builder().interface(&if_name).build() {
+                    Ok(cap) => cap,
+                    Err(e) => {
+                        error!("create capture for {} error: {}", iname, e);
+                        return;
+                    }
+                };
+                if let Some(filter) = &filter {
+                    cap.set_filter(filter);
+                }
+
+                let mut receiver_is_ready = false;
+
+                loop {
+                    if !receiver_is_ready {
+                        // Send a signal to indicate the receiver is ready to receive packets,
+                        // so that the sender can start sending packets without worrying about packet loss.
+                        if let Err(e) = s.send(()) {
+                            error!("send ready signal error: {}", e);
+                        } else {
+                            receiver_is_ready = true;
+                        }
+                    }
+
+                    let pkts = cap.packets();
+                    for pkt in pkts {
+
+                    }
+
+
+                    match cap.fetch_as_vec() {
+                        Ok(packets) => {
+                            let mut pa = Vec::new();
+                            for p in packets {
+                                pa.push(Arc::from(p));
+                            }
+                            if let Err(e) = sender.send(pa) {
+                                // timeout will drop sender
+                                error!("send packet to {} error: {}", iname, e);
+                            }
+                        }
+                        Err(e) => error!("fetch packets from pcapture error: {e}"),
+                    }
+                }
+            });
+        }
+
+        let mut all_ready = true;
+        for _ in 0..interface_count {
+            if let Err(e) = r.recv() {
+                all_ready = false;
+                error!("receive ready signal error: {}", e);
+            }
+        }
+
+        if all_ready {
+            Ok(interface_count)
+        } else {
+            panic!("some receivers failed to start");
+        }
+
+        Ok(0)
     }
     fn run_receiver(
         sender: Sender<Vec<Arc<[u8]>>>,
@@ -814,8 +775,6 @@ impl PistolStream {
                         Ok(packets) => {
                             let mut pa = Vec::new();
                             for p in packets {
-                                // #[cfg(feature = "debug")]
-                                // debug_show_packet(p, Some(EtherTypes::Ipv4));
                                 pa.push(Arc::from(p));
                             }
                             if let Err(e) = sender.send(pa) {

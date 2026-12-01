@@ -66,6 +66,8 @@ pub enum PistolError {
     /* LIB */
     #[error("can not found the target net info, the target may not be online")]
     CanNotFoundNetInfo,
+    #[error("netring error")]
+    NetringError(#[from] netring::Error),
 
     /* ROUTE ERROR */
     #[error("mac address parse error: {mac}")]

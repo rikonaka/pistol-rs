@@ -665,9 +665,6 @@ pub(crate) fn mac_scan(
     let mut mac_scan_rets: HashMap<IpAddr, HashMap<MacAddr, usize>> = HashMap::new();
     let mut all_filters = Vec::new();
     loop {
-        #[cfg(feature = "debug")]
-        let send_start = Instant::now();
-
         let mut all_done = true;
         for (_key, state) in &mut loop_states {
             if state.retries < max_retries && !state.data_recved && !window.is_full() {
@@ -719,26 +716,11 @@ pub(crate) fn mac_scan(
             }
         }
 
-        #[cfg(feature = "debug")]
-        println!(
-            "send packets to {} targets, cost: {:.2}s",
-            targets.len(),
-            send_start.elapsed().as_secs_f32()
-        );
-
         if all_done {
             break;
         }
 
-        #[cfg(feature = "debug")]
-        let recv_start = Instant::now();
         let response = stream.recv_packet(timeout)?;
-        #[cfg(feature = "debug")]
-        println!(
-            "recv {} packets in mac scan, cost: {:.2}s",
-            response.len(),
-            recv_start.elapsed().as_secs_f32()
-        );
 
         let mut matched_packets = 0;
         for r in &response {
@@ -747,8 +729,6 @@ pub(crate) fn mac_scan(
                     matched_packets += 1;
                     match parse_mac_scan_response(r) {
                         Some((addr, mac)) => {
-                            #[cfg(feature = "debug")]
-                            println!("recv mac scan response from {}, mac: {}", addr, mac);
                             for (_key, state) in &mut loop_states {
                                 if state.dst_addr == addr {
                                     state.data_recved = true;
@@ -1130,9 +1110,6 @@ fn scan(
     let mut window = SendWindow::new(send_rate);
     let mut all_filters = Vec::new();
     loop {
-        #[cfg(feature = "debug")]
-        let send_start = Instant::now();
-
         let mut all_done = true;
         for (_key, state) in &mut loop_states {
             let net_info = &state.net_info;
@@ -1198,9 +1175,6 @@ fn scan(
         }
 
         let response = stream.recv_packet(timeout)?;
-        #[cfg(feature = "debug")]
-        let parse_start = Instant::now();
-
         let mut matched_packet_count = 0;
         for r in &response {
             for f in &all_filters {
@@ -1258,16 +1232,6 @@ fn scan(
             }
         }
 
-        #[cfg(feature = "debug")]
-        {
-            let send_rate = matched_packet_count as f64 / send_start.elapsed().as_secs_f64();
-            debug!(
-                "parse packets cost: {:.2}s, matched: {}, speed: {:.2} packets/s",
-                parse_start.elapsed().as_secs_f32(),
-                matched_packet_count,
-                send_rate,
-            );
-        }
         window.update(matched_packet_count);
     }
     port_scans.finish(reports);
