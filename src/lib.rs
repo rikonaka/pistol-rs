@@ -6,7 +6,6 @@ use crossbeam_channel::Sender;
 use crossbeam_channel::unbounded;
 use dns_lookup::lookup_host;
 use netring::BpfFilter;
-use netring::BpfFilterBuilder;
 use netring::Capture as NetringCapture;
 use netring::Injector;
 use pcapture::Capture;
@@ -651,6 +650,7 @@ impl PistolStream {
             let sender = sender.clone();
             let filter = filter.clone();
             let s = s.clone();
+            let if_name = if_name.to_string();
             thread::spawn(move || {
                 debug!("start fast receiver for if_name: {}", iname);
                 let mut cap = match NetringCapture::builder().interface(&if_name).build() {
@@ -661,7 +661,9 @@ impl PistolStream {
                     }
                 };
                 if let Some(filter) = &filter {
-                    cap.set_filter(filter);
+                    if let Err(e) = cap.set_filter(filter) {
+                        eprintln!("netring set filter failed: {e}");
+                    }
                 }
 
                 let mut receiver_is_ready = false;
@@ -677,24 +679,21 @@ impl PistolStream {
                         }
                     }
 
-                    let pkts = cap.packets();
-                    for pkt in pkts {
+                    let mut pa: Vec<Arc<[u8]>> = Vec::new();
+                    let mut pkts = cap.packets();
+                    loop {
+                        let p = match pkts.next_packet() {
+                            Some(p) => p,
+                            None => break,
+                        };
 
+                        let data = p.data();
+                        pa.push(Arc::from(data));
                     }
 
-
-                    match cap.fetch_as_vec() {
-                        Ok(packets) => {
-                            let mut pa = Vec::new();
-                            for p in packets {
-                                pa.push(Arc::from(p));
-                            }
-                            if let Err(e) = sender.send(pa) {
-                                // timeout will drop sender
-                                error!("send packet to {} error: {}", iname, e);
-                            }
-                        }
-                        Err(e) => error!("fetch packets from pcapture error: {e}"),
+                    if let Err(e) = sender.send(pa) {
+                        // timeout will drop sender
+                        error!("send packet to {} error: {}", iname, e);
                     }
                 }
             });
@@ -713,8 +712,6 @@ impl PistolStream {
         } else {
             panic!("some receivers failed to start");
         }
-
-        Ok(0)
     }
     fn run_receiver(
         sender: Sender<Vec<Arc<[u8]>>>,
