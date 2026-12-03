@@ -995,8 +995,15 @@ impl PistolStream {
                 l3_payload.len()
             );
 
-            match self.l2_senders_fast.get(&if_name) {
+            match self.l2_senders_fast.get_mut(&if_name) {
                 Some(inj) => {
+                    let mut slot = inj.allocate(buff.len()).unwrap();
+                    slot.data_mut()[..buff.len()].copy_from_slice(&buff);
+                    slot.set_len(buff.len());
+                    slot.send();
+
+                    inj.flush()?;
+
                     let mut tx = AsyncInjector::new(*inj)?;
                     // If retransmit is 1, it means no retransmission, just send once,
                     // and if retransmit is greater than 1, it means retransmission,
