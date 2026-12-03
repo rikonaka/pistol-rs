@@ -5,6 +5,7 @@ use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_channel::unbounded;
 use dns_lookup::lookup_host;
+use netring::AsyncInjector;
 use netring::BpfFilter;
 use netring::Capture as NetringCapture;
 use netring::Injector;
@@ -859,6 +860,159 @@ impl PistolStream {
             }
         }
         Ok(matched_packets)
+    }
+    async fn send_packet_fast(&mut self, input: SendPacketParam) -> Result<(), PistolError> {
+        loop {
+            // Avoid sending packets before the receiver is ready,
+            // otherwise the sent packets may be lost and can not be received by the receiver.
+            if self.l2_receiver_ready {
+                // Sleep a while in first time to make sure the receiver is ready to receive packets,
+                // since there may be some delay between the receiver is ready and the sender can start sending packets.
+                if !self.l2_receiver_ready_sleep {
+                    // Sleep 50 millis for every receivers.
+                    let mut sleep_millis = self.l2_receiver_count * 100;
+                    if sleep_millis > 500 {
+                        // If there are too many receivers,
+                        // we just sleep 500 millis to avoid sleeping too long.
+                        sleep_millis = 500;
+                    }
+
+                    thread::sleep(Duration::from_millis(sleep_millis));
+                    self.l2_receiver_ready_sleep = true;
+                }
+                break;
+            }
+        }
+
+        let l3_payload = input.l3_payload;
+        let dst_mac = input.dst_mac;
+        let src_mac = input.src_mac;
+        let eth_type = input.eth_type;
+        let if_name = input.if_name;
+        let retransmit = input.retransmit;
+
+        let payload_len = l3_payload.len();
+        let ethernet_buff_len = ETHERNET_HEADER_SIZE + payload_len;
+        let mut buff = vec![0u8; ethernet_buff_len];
+        let mut ethernet_packet = match MutableEthernetPacket::new(&mut buff) {
+            Some(p) => p,
+            None => {
+                return Err(PistolError::BuildPacketError {
+                    location: Location::caller().to_string(),
+                });
+            }
+        };
+        ethernet_packet.set_destination(dst_mac);
+        ethernet_packet.set_source(src_mac);
+        ethernet_packet.set_ethertype(eth_type);
+        ethernet_packet.set_payload(&l3_payload);
+
+        if dst_mac == src_mac {
+            // loopback address
+            match self.l3_senders.get_mut(&if_name) {
+                Some(l3s) => {
+                    if !l3s.is_loopback {
+                        error!(
+                            "the local loopback address sending interface is not a loopback interface"
+                        );
+                    } else {
+                        let debug_msg = format!(
+                            "dm: {}, sm: {}, et: {}, l: {}",
+                            dst_mac,
+                            src_mac,
+                            eth_type.to_string().to_lowercase(),
+                            l3_payload.len()
+                        );
+                        // debug!("send loopback packet through {}: {}", if_name, m);
+                        let mut l3_payload = l3_payload.to_vec();
+                        match eth_type {
+                            EtherTypes::Ipv4 => {
+                                let mut packet = MutableIpv4Packet::new(&mut l3_payload).ok_or(
+                                    PistolError::BuildPacketError {
+                                        location: Location::caller().to_string(),
+                                    },
+                                )?;
+                                packet.set_source(Ipv4Addr::LOCALHOST);
+                                packet.set_destination(Ipv4Addr::LOCALHOST);
+                                for _ in 0..retransmit {
+                                    if let Err(e) =
+                                        l3s.sender_ipv4.send_to(&packet, Ipv4Addr::LOCALHOST.into())
+                                    {
+                                        error!("send packet error, {}, {}", debug_msg, e);
+                                    }
+                                }
+                            }
+                            EtherTypes::Ipv6 => {
+                                let mut packet = MutableIpv6Packet::new(&mut l3_payload).ok_or(
+                                    PistolError::BuildPacketError {
+                                        location: Location::caller().to_string(),
+                                    },
+                                )?;
+                                packet.set_source(Ipv6Addr::LOCALHOST);
+                                packet.set_destination(Ipv6Addr::LOCALHOST);
+                                for _ in 0..retransmit {
+                                    if let Err(e) =
+                                        l3s.sender_ipv6.send_to(&packet, Ipv6Addr::LOCALHOST.into())
+                                    {
+                                        error!("send packet error, {}, {}", debug_msg, e);
+                                    }
+                                }
+                            }
+                            _ => {
+                                error!(
+                                    "unsupported ether_type for loopback packet: {}, drop it",
+                                    eth_type
+                                );
+                            }
+                        }
+                    }
+                }
+                None => error!("failed to find l3_sender for interface {if_name}"),
+            }
+        } else {
+            // normal address
+            let l3_payload_len = l3_payload.len();
+            let ethernet_buff_len = ETHERNET_HEADER_SIZE + l3_payload_len;
+            let mut buff = vec![0u8; ethernet_buff_len];
+            let mut ethernet_packet = match MutableEthernetPacket::new(&mut buff) {
+                Some(p) => p,
+                None => {
+                    return Err(PistolError::BuildPacketError {
+                        location: Location::caller().to_string(),
+                    });
+                }
+            };
+            ethernet_packet.set_destination(dst_mac);
+            ethernet_packet.set_source(src_mac);
+            ethernet_packet.set_ethertype(eth_type);
+            ethernet_packet.set_payload(&l3_payload);
+
+            let debug_msg = format!(
+                "dm: {}, sm: {}, et: {}, l: {}",
+                dst_mac,
+                src_mac,
+                eth_type.to_string().to_lowercase(),
+                l3_payload.len()
+            );
+
+            match self.l2_senders_fast.get(&if_name) {
+                Some(inj) => {
+                    let mut tx = AsyncInjector::new(*inj)?;
+                    // If retransmit is 1, it means no retransmission, just send once,
+                    // and if retransmit is greater than 1, it means retransmission,
+                    // send multiple times (used in flood attack).
+                    for _ in 0..retransmit {
+                        match tx.send(&buff).await {
+                            Ok(_) => (), // debug!("send packet success, {}", m),
+                            Err(e) => error!("send packet error, {}, {}", debug_msg, e),
+                        }
+                    }
+                }
+                None => error!("failed to find l2_sender for interface {if_name}"),
+            }
+        }
+
+        Ok(())
     }
     fn send_packet(&mut self, input: SendPacketParam) -> Result<(), PistolError> {
         loop {
