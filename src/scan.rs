@@ -6,6 +6,7 @@ use crossnet::neigh::NeighborCache;
 use crossnet::neigh::get_neighbor_cache;
 use crossnet::route::RouteCache;
 use crossnet::route::get_route_cache;
+use netring::BpfFilterBuilder;
 use pnet::datalink;
 use pnet::datalink::MacAddr;
 use pnet::packet::Packet;
@@ -1238,9 +1239,8 @@ fn scan(
     Ok(port_scans)
 }
 
-const DEFAULT_TEST_WINDOW_SIZE: usize = 1_000;
-const DEFAULT_INIT_SEND_INTERVAL_NANOS: u64 = 200_000;
-const DEFAULT_SEND_INTERVAL_UPDATE_NANOS: u64 = 200_000;
+// const DEFAULT_TEST_WINDOW_SIZE: usize = 1_000;
+const DEFAULT_TEST_WINDOW_SIZE: usize = 100;
 
 const TCP_SYN_ACK_BOTH_FILTER: &str =
     "(tcp and ((tcp[tcpflags] & (tcp-syn|tcp-ack)) == (tcp-syn|tcp-ack)))";
@@ -1249,181 +1249,137 @@ const ICMP_UNREACH_FILTER: &str = "(icmp and icmp[icmptype] == 3)";
 const ICMP6_UNREACH_FILTER: &str = "(icmp6 and icmp6[icmp6type] == 1)";
 const UDP_FILTER: &str = "udp";
 
-/// Return the optimal send interval value.
-/// This function is a variant of the send function,
-/// used to determine the send interval value.
-pub(crate) fn tcp_send_interval_test(
+pub(crate) fn tcp_send_test(
     scan_target: PortScanTargetWithNetInfo,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
-    search_steps: usize,
-) -> Result<u64, PistolError> {
-    let window_size = DEFAULT_TEST_WINDOW_SIZE;
-    // for debug
-    // window_size = 100.0;
-    let mut send_interval_nanos = DEFAULT_INIT_SEND_INTERVAL_NANOS;
-
+) -> Result<(), PistolError> {
     let dst_addr = scan_target.net_info.inferred_dst_addr;
     let filter = Some(format!(
         "src host {dst_addr} and ({TCP_SYN_ACK_BOTH_FILTER} or {TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER})"
     ));
-
-    // send_interval: recv_success_rate
-    let mut map: HashMap<u64, f64> = HashMap::new();
+    // let filter = BpfFilterBuilder::new().src_host(dst_addr).build()?;
 
     let mut stream = PistolStream::new();
-    let send_interval = 0;
-    stream.init(filter, if_name, send_interval)?;
+    // stream.init_fast(Some(filter), if_name)?;
+    // stream.init(filter, if_name, 800_000)?;
+    stream.init_half(filter, if_name)?;
 
-    for _ in 0..search_steps {
-        debug!("testing on interval {send_interval_nanos} ns");
-        let scan_target = scan_target.clone();
+    let scan_target = scan_target.clone();
 
-        let nt = scan_target.net_info;
-        // There should be only one target port when run send rate test.
-        let dst_port = if nt.is_valid {
-            match scan_target.dst_ports.len() {
-                0 => {
-                    warn!(
-                        "at least one target port should be provided for network send rate detection"
-                    );
-                    80
-                }
-                1 => scan_target.dst_ports[0],
-                _ => {
-                    warn!(
-                        "network send rate detection only requires one target port, and the program will only use the first port"
-                    );
-                    scan_target.dst_ports[0]
-                }
+    let nt = scan_target.net_info;
+    // There should be only one target port when run send rate test.
+    let dst_port = if nt.is_valid {
+        match scan_target.dst_ports.len() {
+            0 => {
+                warn!(
+                    "at least one target port should be provided for network send rate detection"
+                );
+                80
             }
-        } else {
-            return Err(PistolError::CanNotFoundNetInfo);
-        };
-
-        let dst_mac = nt.inferred_dst_mac;
-        let src_mac = nt.inferred_src_mac;
-        let dst_addr = nt.inferred_dst_addr;
-        let src_addr = nt.inferred_src_addr;
-        let if_name = nt.inferred_interface.name;
-        let mut rets = Vec::new();
-
-        for _ in 0..max_retries {
-            let mut all_filters = Vec::new();
-
-            let method = ScanMethod::Syn;
-            match dst_addr {
-                IpAddr::V4(dst_ipv4) => {
-                    let src_ipv4 = match src_addr {
-                        IpAddr::V4(s) => s,
-                        _ => {
-                            // When dst is ipv4, the src must be ipv4 too.
-                            return Err(PistolError::AttackAddressNotMatch { addr: src_addr });
-                        }
-                    };
-
-                    let if_name = if_name.clone();
-                    let src_port = match scan_target.src_port {
-                        Some(s) => s,
-                        None => random_port(),
-                    };
-                    let (spp, filters) = build_scan_buff(
-                        dst_mac, dst_ipv4, dst_port, src_mac, src_ipv4, src_port, if_name, method,
-                    )?;
-                    all_filters.extend(filters);
-
-                    let s = Instant::now();
-                    for _ in 0..window_size {
-                        let spp = spp.clone();
-                        stream.send_packet(spp)?;
-                        // Manual sleep time, the data is sent too fast.
-                        // We let this program send it all out.
-                        thread::sleep(Duration::from_nanos(send_interval_nanos));
-                    }
-
-                    let cost_f64 = s.elapsed().as_secs_f64();
-                    debug!("total cost: {:.3}s", cost_f64,);
-                }
-                IpAddr::V6(dst_ipv6) => {
-                    let src_ipv6 = match src_addr {
-                        IpAddr::V6(s) => s,
-                        _ => {
-                            return Err(PistolError::AttackAddressNotMatch { addr: src_addr });
-                        }
-                    };
-
-                    let if_name = if_name.clone();
-                    let src_port = match scan_target.src_port {
-                        Some(s) => s,
-                        None => random_port(),
-                    };
-                    let (spp, filters) = build_scan_buff6(
-                        dst_mac, dst_ipv6, dst_port, src_mac, src_ipv6, src_port, if_name, method,
-                    )?;
-                    all_filters.extend(filters);
-
-                    let s = Instant::now();
-                    for _ in 0..window_size {
-                        let spp = spp.clone();
-                        stream.send_packet(spp)?;
-                        thread::sleep(Duration::from_nanos(send_interval_nanos));
-                    }
-                    let cost_f64 = s.elapsed().as_secs_f64();
-                    debug!("total cost: {:.3}s", cost_f64,);
-                }
+            1 => scan_target.dst_ports[0],
+            _ => {
+                warn!(
+                    "network send rate detection only requires one target port, and the program will only use the first port"
+                );
+                scan_target.dst_ports[0]
             }
-
-            let response = stream.recv_packet(timeout)?;
-
-            let mut matched_packet_num = 0;
-            for r in &response {
-                for f in &all_filters {
-                    if f.check_fast(r) {
-                        matched_packet_num += 1;
-                        break;
-                    }
-                }
-            }
-
-            debug!("window: {}, recved: {}", window_size, matched_packet_num);
-            rets.push(matched_packet_num);
         }
+    } else {
+        return Err(PistolError::CanNotFoundNetInfo);
+    };
 
-        let mut sum = 0;
-        for c in rets {
-            sum += c;
-        }
+    let dst_mac = nt.inferred_dst_mac;
+    let src_mac = nt.inferred_src_mac;
+    let dst_addr = nt.inferred_dst_addr;
+    let src_addr = nt.inferred_src_addr;
+    let if_name = nt.inferred_interface.name;
 
-        let avg_count = sum / max_retries;
-        let recv_success_rate = avg_count as f64 / window_size as f64;
-        match map.get_mut(&send_interval_nanos) {
-            Some(r) => {
-                if *r > recv_success_rate {
-                    // Take the lowest success rate as the final success rate.
-                    *r = recv_success_rate;
+    for _ in 0..max_retries {
+        let mut all_filters = Vec::new();
+
+        let method = ScanMethod::Syn;
+        match dst_addr {
+            IpAddr::V4(dst_ipv4) => {
+                let src_ipv4 = match src_addr {
+                    IpAddr::V4(s) => s,
+                    _ => {
+                        // When dst is ipv4, the src must be ipv4 too.
+                        return Err(PistolError::AttackAddressNotMatch { addr: src_addr });
+                    }
+                };
+
+                let if_name = if_name.clone();
+                let src_port = match scan_target.src_port {
+                    Some(s) => s,
+                    None => random_port(),
+                };
+                let (spp, filters) = build_scan_buff(
+                    dst_mac, dst_ipv4, dst_port, src_mac, src_ipv4, src_port, if_name, method,
+                )?;
+                all_filters.extend(filters);
+
+                let s = Instant::now();
+                for _ in 0..DEFAULT_TEST_WINDOW_SIZE {
+                    let spp = spp.clone();
+                    stream.send_packet_fast(spp)?;
+                    // Manual sleep time, the data is sent too fast.
+                    // We let this program send it all out.
+                    // thread::sleep(Duration::from_nanos(send_interval_nanos));
                 }
+
+                let cost_f64 = s.elapsed().as_secs_f64();
+                debug!("total cost: {:.3}s", cost_f64,);
             }
-            None => {
-                map.insert(send_interval_nanos, recv_success_rate);
+            IpAddr::V6(dst_ipv6) => {
+                let src_ipv6 = match src_addr {
+                    IpAddr::V6(s) => s,
+                    _ => {
+                        return Err(PistolError::AttackAddressNotMatch { addr: src_addr });
+                    }
+                };
+
+                let if_name = if_name.clone();
+                let src_port = match scan_target.src_port {
+                    Some(s) => s,
+                    None => random_port(),
+                };
+                let (spp, filters) = build_scan_buff6(
+                    dst_mac, dst_ipv6, dst_port, src_mac, src_ipv6, src_port, if_name, method,
+                )?;
+                all_filters.extend(filters);
+
+                let s = Instant::now();
+                for _ in 0..DEFAULT_TEST_WINDOW_SIZE {
+                    let spp = spp.clone();
+                    stream.send_packet_fast(spp)?;
+                    // thread::sleep(Duration::from_nanos(send_interval_nanos));
+                }
+                let cost_f64 = s.elapsed().as_secs_f64();
+                debug!("total cost: {:.3}s", cost_f64,);
             }
         }
 
-        send_interval_nanos += DEFAULT_SEND_INTERVAL_UPDATE_NANOS;
+        let response = stream.recv_packet(timeout)?;
+
+        let mut matched_packet_num = 0;
+        for r in &response {
+            for f in &all_filters {
+                if f.check_fast(r) {
+                    matched_packet_num += 1;
+                    break;
+                }
+            }
+        }
+
+        debug!(
+            "window: {}, recved: {}",
+            DEFAULT_TEST_WINDOW_SIZE, matched_packet_num
+        );
     }
 
-    debug!("send_interval map: {:?}", map);
-
-    let mut best_send_interval = DEFAULT_INIT_SEND_INTERVAL_NANOS;
-    let mut best_recv_success_rate = 0.0;
-    for (k, v) in map {
-        if v > best_recv_success_rate {
-            best_send_interval = k;
-            best_recv_success_rate = v;
-        }
-    }
-
-    Ok(best_send_interval)
+    Ok(())
 }
 
 pub(crate) fn tcp_syn_scan(

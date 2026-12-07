@@ -5,7 +5,6 @@ use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_channel::unbounded;
 use dns_lookup::lookup_host;
-use netring::AsyncInjector;
 use netring::BpfFilter;
 use netring::Capture as NetringCapture;
 use netring::Injector;
@@ -510,6 +509,7 @@ impl<V> LoopStates<V> {
     }
 }
 
+#[allow(dead_code)]
 fn get_ts() -> String {
     let now = Local::now();
     let ts = now.format("%H:%M:%S%.6f");
@@ -560,6 +560,7 @@ impl PistolStream {
             send_interval: 800000,
         }
     }
+    // Netring version.
     fn init_sender_layer2_fast(&mut self) -> Result<(), PistolError> {
         for interface in datalink::interfaces() {
             debug!("init l2 fast sender for interface: {}", interface.name);
@@ -628,6 +629,7 @@ impl PistolStream {
         }
         Ok(())
     }
+    /// Netring version.
     fn run_receiver_fast(
         sender: Sender<Vec<Arc<[u8]>>>,
         filter: Option<BpfFilter>,
@@ -667,34 +669,32 @@ impl PistolStream {
                     }
                 }
 
-                let mut receiver_is_ready = false;
+                // Send a signal to indicate the receiver is ready to receive packets,
+                // so that the sender can start sending packets without worrying about packet loss.
+                if let Err(e) = s.send(()) {
+                    error!("send ready signal error: {}", e);
+                }
 
+                let blocking_timeout = Duration::MAX;
                 loop {
-                    if !receiver_is_ready {
-                        // Send a signal to indicate the receiver is ready to receive packets,
-                        // so that the sender can start sending packets without worrying about packet loss.
-                        if let Err(e) = s.send(()) {
-                            error!("send ready signal error: {}", e);
-                        } else {
-                            receiver_is_ready = true;
-                        }
-                    }
-
                     let mut pa: Vec<Arc<[u8]>> = Vec::new();
-                    let mut pkts = cap.packets();
-                    loop {
-                        let p = match pkts.next_packet() {
-                            Some(p) => p,
-                            None => break,
-                        };
-
-                        let data = p.data();
-                        pa.push(Arc::from(data));
+                    match cap.next_batch_blocking(blocking_timeout) {
+                        Ok(pb) => {
+                            if let Some(batch) = pb {
+                                for pkt in &batch {
+                                    let d = pkt.data();
+                                    pa.push(Arc::from(d));
+                                }
+                            }
+                        }
+                        Err(e) => error!("next batch blocking failed: {e}"),
                     }
 
-                    if let Err(e) = sender.send(pa) {
-                        // timeout will drop sender
-                        error!("send packet to {} error: {}", iname, e);
+                    if pa.len() > 0 {
+                        if let Err(e) = sender.send(pa) {
+                            // timeout will drop sender
+                            error!("send packet to {} error: {}", iname, e);
+                        }
                     }
                 }
             });
@@ -775,9 +775,12 @@ impl PistolStream {
                             for p in packets {
                                 pa.push(Arc::from(p));
                             }
-                            if let Err(e) = sender.send(pa) {
-                                // timeout will drop sender
-                                error!("send packet to {} error: {}", iname, e);
+
+                            if pa.len() > 0 {
+                                if let Err(e) = sender.send(pa) {
+                                    // timeout will drop sender
+                                    error!("send packet to {} error: {}", iname, e);
+                                }
                             }
                         }
                         Err(e) => error!("fetch packets from pcapture error: {e}"),
@@ -803,6 +806,7 @@ impl PistolStream {
     /// Initialize the PistolStream,
     /// which includes initializing the layer2 sender,
     /// layer3 sender and receiver.
+    /// Normal sender, normal receiver.
     fn init(
         &mut self,
         filter: Option<String>,
@@ -813,6 +817,45 @@ impl PistolStream {
         self.init_sender_layer3()?;
 
         self.send_interval = send_interval;
+
+        let (sender, receiver) = unbounded::<Vec<Arc<[u8]>>>();
+        self.l2_receiver = Some(receiver);
+
+        match Self::run_receiver(sender, filter, if_name) {
+            Ok(count) => {
+                self.l2_receiver_count = count;
+                self.l2_receiver_ready = true;
+                debug!("{count} receiver(s) is ready");
+            }
+            Err(e) => error!("init receiver error: {}", e),
+        }
+
+        Ok(())
+    }
+    /// Fast sender, fast receiver.
+    fn init_fast(&mut self, filter: Option<BpfFilter>, if_name: &str) -> Result<(), PistolError> {
+        self.init_sender_layer3()?;
+        // for test
+        self.init_sender_layer2_fast()?;
+
+        let (sender, receiver) = unbounded::<Vec<Arc<[u8]>>>();
+        self.l2_receiver = Some(receiver);
+
+        match Self::run_receiver_fast(sender, filter, if_name) {
+            Ok(count) => {
+                self.l2_receiver_count = count;
+                self.l2_receiver_ready = true;
+                debug!("{count} receiver(s) is ready");
+            }
+            Err(e) => error!("init receiver error: {}", e),
+        }
+
+        Ok(())
+    }
+    /// Fast sender, normal receiver.
+    fn init_half(&mut self, filter: Option<String>, if_name: &str) -> Result<(), PistolError> {
+        self.init_sender_layer3()?;
+        self.init_sender_layer2_fast()?;
 
         let (sender, receiver) = unbounded::<Vec<Arc<[u8]>>>();
         self.l2_receiver = Some(receiver);
@@ -861,7 +904,7 @@ impl PistolStream {
         }
         Ok(matched_packets)
     }
-    async fn send_packet_fast(&mut self, input: SendPacketParam) -> Result<(), PistolError> {
+    fn send_packet_fast(&mut self, input: SendPacketParam) -> Result<(), PistolError> {
         loop {
             // Avoid sending packets before the receiver is ready,
             // otherwise the sent packets may be lost and can not be received by the receiver.
@@ -997,22 +1040,22 @@ impl PistolStream {
 
             match self.l2_senders_fast.get_mut(&if_name) {
                 Some(inj) => {
-                    let mut slot = inj.allocate(buff.len()).unwrap();
-                    slot.data_mut()[..buff.len()].copy_from_slice(&buff);
-                    slot.set_len(buff.len());
-                    slot.send();
-
-                    inj.flush()?;
-
-                    let mut tx = AsyncInjector::new(*inj)?;
                     // If retransmit is 1, it means no retransmission, just send once,
                     // and if retransmit is greater than 1, it means retransmission,
                     // send multiple times (used in flood attack).
                     for _ in 0..retransmit {
-                        match tx.send(&buff).await {
-                            Ok(_) => (), // debug!("send packet success, {}", m),
-                            Err(e) => error!("send packet error, {}, {}", debug_msg, e),
-                        }
+                        let mut slot = match inj.allocate(buff.len()) {
+                            Some(s) => s,
+                            None => return Err(PistolError::AllocateTXFrameFailed),
+                        };
+
+                        slot.data_mut()[..buff.len()].copy_from_slice(&buff);
+                        slot.set_len(buff.len());
+                        slot.send();
+                    }
+
+                    if let Err(e) = inj.flush() {
+                        error!("flush error, {e}, {debug_msg}")
                     }
                 }
                 None => error!("failed to find l2_sender for interface {if_name}"),
@@ -1274,7 +1317,7 @@ impl Pistol {
         self.send_rate
     }
     fn init_logger(&mut self) {
-        if self.ready_logger {
+        if !self.ready_logger {
             if let Some(log_level) = self.log_level {
                 let subscriber = FmtSubscriber::builder()
                     .with_ansi(false)
@@ -1829,19 +1872,14 @@ impl Pistol {
         ret.layer2_cost = dur;
         Ok(ret)
     }
-    /// Search for the optimal packet send interval value.
-    pub fn run_send_interval_test(
+    /// Performance optimization test.
+    pub fn tcp_send_test(
         &mut self,
         dst_addr: IpAddr,
         dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
-        search_steps: usize,
-    ) -> Result<u64, PistolError> {
-        if search_steps == 0 {
-            panic!("the search steps parameter cannot be zero");
-        }
-
+    ) -> Result<(), PistolError> {
         self.init_logger();
         let (scan_target, _dur) = PortScanTargetWithNetInfo::infer_single(
             dst_addr,
@@ -1851,14 +1889,8 @@ impl Pistol {
             self.send_interval,
             self.timeout,
         )?;
-        let best_send_interval = scan::tcp_send_interval_test(
-            scan_target,
-            &self.if_name,
-            self.timeout,
-            self.max_retries,
-            search_steps,
-        )?;
-        Ok(best_send_interval)
+        scan::tcp_send_test(scan_target, &self.if_name, self.timeout, self.max_retries)?;
+        Ok(())
     }
     /// TCP Window Scan.
     /// Window scan is exactly the same as ACK scan except
@@ -4503,9 +4535,9 @@ mod tests {
         println!("{:?}({:.2}s)", mac, rtt.as_secs_f32());
     }
     #[test]
-    fn test_run_send_interval_test() {
+    fn test_tcp_send_test() {
         let mut pistol = Pistol::new();
-        pistol.set_max_retries(4);
+        pistol.set_max_retries(1);
         pistol.set_timeout(3.5);
         pistol.set_log_level("debug");
         pistol.set_interface("ens33");
@@ -4515,12 +4547,9 @@ mod tests {
         let src_addr = None;
         let src_port = None;
 
-        let search_steps = 8;
-
-        let best_window_size = pistol
-            .run_send_interval_test(dst_addr, dst_port, src_addr, src_port, search_steps)
+        pistol
+            .tcp_send_test(dst_addr, dst_port, src_addr, src_port)
             .unwrap();
-        println!("best window size: {}", best_window_size);
     }
     #[test]
     fn test_tcp_syn_scan() {

@@ -40,6 +40,8 @@ pub enum PistolError {
     LockVarFailed { e: String },
     #[error("can not found the interface for the destination address {addr}")]
     CanNotFoundInterface { addr: IpAddr },
+    #[error("bpf build error")]
+    BpfBuildError(#[from] netring::BpfBuildError),
 
     /* SERVICE DETECT ERROR */
     #[error("parse int error")]
@@ -68,6 +70,8 @@ pub enum PistolError {
     CanNotFoundNetInfo,
     #[error("netring error")]
     NetringError(#[from] netring::Error),
+    #[error("allocate a TX frame failed")]
+    AllocateTXFrameFailed,
 
     /* ROUTE ERROR */
     #[error("mac address parse error: {mac}")]
