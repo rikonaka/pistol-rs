@@ -255,6 +255,7 @@ pub(crate) fn arp_scan_raw(
             }
         }
     }
+    debug!("get macs {:?}", macs);
     Ok((macs, start.elapsed()))
 }
 
@@ -1326,7 +1327,7 @@ pub(crate) fn tcp_send_test(
                     stream.send_packet_fast(spp)?;
                     // Manual sleep time, the data is sent too fast.
                     // We let this program send it all out.
-                    // thread::sleep(Duration::from_nanos(send_interval_nanos));
+                    thread::sleep(Duration::from_nanos(200_000));
                 }
 
                 let cost_f64 = s.elapsed().as_secs_f64();

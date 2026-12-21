@@ -1044,6 +1044,11 @@ impl PistolStream {
                     // and if retransmit is greater than 1, it means retransmission,
                     // send multiple times (used in flood attack).
                     for _ in 0..retransmit {
+                        let free_slots = inj.available_slots();
+                        if free_slots == 0 {
+                            println!("环形队列已满，无法继续发包");
+                        }
+
                         let mut slot = match inj.allocate(buff.len()) {
                             Some(s) => s,
                             None => return Err(PistolError::AllocateTXFrameFailed),
