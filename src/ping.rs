@@ -29,7 +29,6 @@ use crate::PingTargetWithNetInfo;
 use crate::PistolStream;
 use crate::SendPacketParam;
 use crate::SendRate;
-use crate::SendWindow;
 use crate::error::PistolError;
 use crate::layer::PacketFilter;
 use crate::scan::PortStatus;
@@ -442,7 +441,6 @@ struct PingState {
 
 fn ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    send_interval: u64,
     method: PingMethods,
     if_name: &str,
     timeout: Duration,
@@ -450,11 +448,7 @@ fn ping(
     send_rate: SendRate,
 ) -> Result<HostPings, PistolError> {
     let mut stream = PistolStream::new();
-    stream.init(
-        Some(String::from("tcp or udp or icmp or icmp6")),
-        if_name,
-        send_interval,
-    )?;
+    stream.init(Some(String::from("tcp or udp or icmp or icmp6")), if_name)?;
 
     let mut pistol_pings = HostPings::new(max_retries);
     let mut reports = Vec::new();
@@ -483,10 +477,10 @@ fn ping(
         PingMethods::Icmpv6Echo,
     ];
 
-    let mut window = SendWindow::new(send_rate);
     loop {
         let mut all_done = true;
         let mut all_filters = Vec::new();
+        let mut send_count = 0;
         for (_key, state) in &mut loop_states {
             let ni = state.net_info.clone();
             let dst_mac = ni.inferred_dst_mac;
@@ -518,7 +512,10 @@ fn ping(
                         None
                     };
 
-                    if state.retries < max_retries && !state.data_recved && !window.is_full() {
+                    if state.retries < max_retries
+                        && !state.data_recved
+                        && send_count <= send_rate.value()
+                    {
                         let (spp, filters) = build_ping_buff(
                             dst_mac, dst_ipv4, dst_port, src_mac, src_ipv4, src_port, if_name,
                             method,
@@ -528,6 +525,7 @@ fn ping(
 
                         state.retries += 1;
                         all_done = false;
+                        send_count += 1;
                     }
                 }
                 IpAddr::V6(dst_ipv6) => {
@@ -555,7 +553,10 @@ fn ping(
                             None
                         };
 
-                    if state.retries < max_retries && !state.data_recved && !window.is_full() {
+                    if state.retries < max_retries
+                        && !state.data_recved
+                        && send_count <= send_rate.value()
+                    {
                         let (spp, filters) = build_ping_buff6(
                             dst_mac, dst_ipv6, dst_port, src_mac, src_ipv6, src_port, if_name,
                             method,
@@ -565,6 +566,7 @@ fn ping(
 
                         state.retries += 1;
                         all_done = false;
+                        send_count += 1;
                     }
                 }
             }
@@ -576,11 +578,9 @@ fn ping(
 
         let response = stream.recv_packet(timeout)?;
 
-        let mut matched_packets = 0;
         for r in &response {
             for f in &all_filters {
                 if f.check(&r) {
-                    matched_packets += 1;
                     let addr = if let Some(addr) = f.icmp_ip() {
                         // icmp ping or icmpv6 ping
                         Some(addr)
@@ -618,8 +618,6 @@ fn ping(
                 }
             }
         }
-
-        window.update(matched_packets);
     }
     pistol_pings.finish(reports);
     Ok(pistol_pings)
@@ -627,7 +625,6 @@ fn ping(
 
 pub(crate) fn tcp_syn_ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -635,7 +632,6 @@ pub(crate) fn tcp_syn_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        send_interval,
         PingMethods::Syn,
         if_name,
         timeout,
@@ -646,7 +642,6 @@ pub(crate) fn tcp_syn_ping(
 
 pub(crate) fn tcp_ack_ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -654,7 +649,6 @@ pub(crate) fn tcp_ack_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        send_interval,
         PingMethods::Ack,
         if_name,
         timeout,
@@ -665,7 +659,6 @@ pub(crate) fn tcp_ack_ping(
 
 pub(crate) fn udp_ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -673,7 +666,6 @@ pub(crate) fn udp_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        send_interval,
         PingMethods::Udp,
         if_name,
         timeout,
@@ -684,7 +676,6 @@ pub(crate) fn udp_ping(
 
 pub(crate) fn icmp_echo_ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -692,7 +683,6 @@ pub(crate) fn icmp_echo_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        send_interval,
         PingMethods::IcmpEcho,
         if_name,
         timeout,
@@ -703,7 +693,6 @@ pub(crate) fn icmp_echo_ping(
 
 pub(crate) fn icmp_timestamp_ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -711,7 +700,6 @@ pub(crate) fn icmp_timestamp_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        send_interval,
         PingMethods::IcmpTimeStamp,
         if_name,
         timeout,
@@ -722,7 +710,6 @@ pub(crate) fn icmp_timestamp_ping(
 
 pub(crate) fn icmp_address_mask_ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -730,7 +717,6 @@ pub(crate) fn icmp_address_mask_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        send_interval,
         PingMethods::IcmpAddressMask,
         if_name,
         timeout,
@@ -741,7 +727,6 @@ pub(crate) fn icmp_address_mask_ping(
 
 pub(crate) fn icmpv6_ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -749,7 +734,6 @@ pub(crate) fn icmpv6_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        send_interval,
         PingMethods::Icmpv6Echo,
         if_name,
         timeout,

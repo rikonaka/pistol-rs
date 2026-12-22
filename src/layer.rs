@@ -112,6 +112,7 @@ fn get_icmpv6_payload_fast(icmpv6_packet: &[u8]) -> &[u8] {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Layer2Filter {
+    #[allow(unused)]
     pub(crate) name: String,
     pub(crate) src_mac: Option<MacAddr>, // response packet src mac
     pub(crate) dst_mac: Option<MacAddr>, // response packet dst mac
@@ -177,6 +178,7 @@ impl Layer2Filter {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Layer3Filter {
+    #[allow(unused)]
     pub(crate) name: String,
     pub(crate) layer2: Option<Layer2Filter>,
     pub(crate) src_addr: Option<IpAddr>, // response packet
@@ -401,44 +403,12 @@ impl Layer3Filter {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Layer4FilterTcpUdp {
+    #[allow(unused)]
     pub(crate) name: String,
     pub(crate) layer3: Option<Layer3Filter>,
     pub(crate) src_port: Option<u16>, // response tcp or udp packet src port
     pub(crate) dst_port: Option<u16>, // response tcp or udp packet dst port
     pub(crate) flag: Option<u8>,      // response tcp packet flag, only for tcp packet
-}
-
-/// for debug use, return (src_ip, dst_ip)
-#[allow(dead_code)]
-fn get_ip(ethernet_packet: &[u8]) -> Option<(IpAddr, IpAddr)> {
-    let ethernet_packet = match EthernetPacket::new(&ethernet_packet) {
-        Some(ethernet_packet) => ethernet_packet,
-        None => return None,
-    };
-
-    match ethernet_packet.get_ethertype() {
-        EtherTypes::Ipv4 => {
-            let ipv4_packet = match Ipv4Packet::new(ethernet_packet.payload()) {
-                Some(i) => i,
-                None => return None,
-            };
-            Some((
-                ipv4_packet.get_source().into(),
-                ipv4_packet.get_destination().into(),
-            ))
-        }
-        EtherTypes::Ipv6 => {
-            let ipv6_packet = match Ipv6Packet::new(ethernet_packet.payload()) {
-                Some(i) => i,
-                None => return None,
-            };
-            Some((
-                ipv6_packet.get_source().into(),
-                ipv6_packet.get_destination().into(),
-            ))
-        }
-        _ => None,
-    }
 }
 
 impl Layer4FilterTcpUdp {
@@ -964,6 +934,7 @@ impl PayloadMatch {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Layer4FilterIcmp {
+    #[allow(unused)]
     pub(crate) name: String,
     pub(crate) layer3: Option<Layer3Filter>,
     pub(crate) icmp_type: Option<IcmpType>, // response icmp packet types
@@ -1086,6 +1057,7 @@ impl Layer4FilterIcmp {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Layer4FilterIcmpv6 {
+    #[allow(unused)]
     pub(crate) name: String,
     pub(crate) layer3: Option<Layer3Filter>,
     pub(crate) icmpv6_type: Option<Icmpv6Type>, // response icmp packet types
@@ -1245,6 +1217,7 @@ impl PacketFilter {
             false
         }
     }
+    #[allow(unused)]
     pub(crate) fn name(&self) -> String {
         match self {
             PacketFilter::Layer2Filter(l2) => l2.name.clone(),

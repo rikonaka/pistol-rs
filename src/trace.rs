@@ -108,7 +108,6 @@ fn syn_trace_ipv4(
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
     src_port: u16,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
@@ -122,7 +121,7 @@ fn syn_trace_ipv4(
         "({tcp_syn_ack_filter} or {tcp_rst_filter} or {icmp_timeexceeded_unreach_filter}) and dst host {src_ipv4}"
     ));
 
-    stream.init(filter, &if_name, send_interval)?;
+    stream.init(filter, &if_name)?;
 
     let mut trace = Trace::new(dst_ipv4.into());
     let mut rng = rand::rng();
@@ -187,7 +186,6 @@ fn syn_trace_ipv6(
     src_mac: MacAddr,
     src_ipv6: Ipv6Addr,
     src_port: u16,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
@@ -200,7 +198,7 @@ fn syn_trace_ipv6(
     let filter = Some(format!(
         "({tcp_syn_ack_filter} or {tcp_rst_filter} or {icmp6_timeexceeded_unreach_filter}) and dst host {src_ipv6}"
     ));
-    stream.init(filter, &if_name, send_interval)?;
+    stream.init(filter, &if_name)?;
 
     let mut trace = Trace::new(dst_ipv6.into());
     let mut last_response_hop_limit = 0;
@@ -251,7 +249,6 @@ fn syn_trace_ipv6(
 /// The default target port is 80 if not specified.
 pub fn syn_trace(
     trace_target: TraceTargetWithNetInfo,
-    send_interval: u64,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
     let net_info = trace_target.net_info;
@@ -282,15 +279,7 @@ pub fn syn_trace(
             };
             let if_name = net_info.inferred_interface.name.as_str();
             syn_trace_ipv4(
-                dst_mac,
-                dst_ipv4,
-                dst_port,
-                src_mac,
-                src_ipv4,
-                src_port,
-                send_interval,
-                if_name,
-                timeout,
+                dst_mac, dst_ipv4, dst_port, src_mac, src_ipv4, src_port, if_name, timeout,
             )
         }
         IpAddr::V6(dst_ipv6) => {
@@ -304,15 +293,7 @@ pub fn syn_trace(
             };
             let if_name = net_info.inferred_interface.name.as_str();
             syn_trace_ipv6(
-                dst_mac,
-                dst_ipv6,
-                dst_port,
-                src_mac,
-                src_ipv6,
-                src_port,
-                send_interval,
-                if_name,
-                timeout,
+                dst_mac, dst_ipv6, dst_port, src_mac, src_ipv6, src_port, if_name, timeout,
             )
         }
     }
@@ -323,7 +304,6 @@ fn icmp_trace_ipv4(
     dst_ipv4: Ipv4Addr,
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
@@ -331,7 +311,7 @@ fn icmp_trace_ipv4(
     let filter = Some(format!(
         "icmp and (icmp[icmptype] == icmp-echoreply or icmp[icmptype] == icmp-timeexceeded or icmp[icmptype] == icmp-unreach) and dst host {src_ipv4}"
     ));
-    stream.init(filter, if_name, send_interval)?;
+    stream.init(filter, if_name)?;
 
     let mut trace = Trace::new(dst_ipv4.into());
     let mut rng = rand::rng();
@@ -400,7 +380,6 @@ fn icmp_trace_ipv6(
     dst_ipv6: Ipv6Addr,
     src_mac: MacAddr,
     src_ipv6: Ipv6Addr,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
@@ -408,7 +387,7 @@ fn icmp_trace_ipv6(
     let filter = Some(format!(
         "icmp6 and (icmp6[icmptype] == icmp6-echoreply or icmp6[icmptype] == icmp6-timeexceeded or icmp6[icmptype] == icmp6-unreach) and dst host {src_ipv6}"
     ));
-    stream.init(filter, if_name, send_interval)?;
+    stream.init(filter, if_name)?;
 
     let mut trace = Trace::new(dst_ipv6.into());
     let mut rng = rand::rng();
@@ -466,7 +445,6 @@ fn icmp_trace_ipv6(
 
 pub fn icmp_trace(
     trace_target: TraceTargetWithNetInfo,
-    send_interval: u64,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
     let net_info = trace_target.net_info;
@@ -484,15 +462,7 @@ pub fn icmp_trace(
                 }
             };
             let if_name = net_info.inferred_interface.name.as_str();
-            icmp_trace_ipv4(
-                dst_mac,
-                dst_ipv4,
-                src_mac,
-                src_ipv4,
-                send_interval,
-                if_name,
-                timeout,
-            )
+            icmp_trace_ipv4(dst_mac, dst_ipv4, src_mac, src_ipv4, if_name, timeout)
         }
         IpAddr::V6(dst_ipv6) => {
             let src_ipv6 = match src_addr {
@@ -502,15 +472,7 @@ pub fn icmp_trace(
                 }
             };
             let if_name = net_info.inferred_interface.name.as_str();
-            icmp_trace_ipv6(
-                dst_mac,
-                dst_ipv6,
-                src_mac,
-                src_ipv6,
-                send_interval,
-                if_name,
-                timeout,
-            )
+            icmp_trace_ipv6(dst_mac, dst_ipv6, src_mac, src_ipv6, if_name, timeout)
         }
     }
 }
@@ -520,7 +482,6 @@ fn udp_trace_ipv4(
     dst_ipv4: Ipv4Addr,
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
@@ -532,7 +493,7 @@ fn udp_trace_ipv4(
     let filter = Some(format!(
         "({udp_filter} or {icmp_filter}) and dst host {src_ipv4}"
     ));
-    stream.init(filter, if_name, send_interval)?;
+    stream.init(filter, if_name)?;
 
     let mut trace = Trace::new(dst_ipv4.into());
     let mut rng = rand::rng();
@@ -595,7 +556,6 @@ fn udp_trace_ipv6(
     dst_ipv6: Ipv6Addr,
     src_mac: MacAddr,
     src_ipv6: Ipv6Addr,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
@@ -607,7 +567,7 @@ fn udp_trace_ipv6(
     let filter = Some(format!(
         "({udp_filter} or {icmp6_filter}) and dst host {src_ipv6}"
     ));
-    stream.init(filter, if_name, send_interval)?;
+    stream.init(filter, if_name)?;
 
     let mut trace = Trace::new(dst_ipv6.into());
     let mut last_response_hop_limit = 0;
@@ -659,7 +619,6 @@ fn udp_trace_ipv6(
 
 pub fn udp_trace(
     trace_target: TraceTargetWithNetInfo,
-    send_interval: u64,
     timeout: Duration,
 ) -> Result<Trace, PistolError> {
     let net_info = trace_target.net_info;
@@ -676,15 +635,7 @@ pub fn udp_trace(
                 }
             };
             let if_name = net_info.inferred_interface.name.as_str();
-            udp_trace_ipv4(
-                dst_mac,
-                dst_ipv4,
-                src_mac,
-                src_ipv4,
-                send_interval,
-                if_name,
-                timeout,
-            )
+            udp_trace_ipv4(dst_mac, dst_ipv4, src_mac, src_ipv4, if_name, timeout)
         }
         IpAddr::V6(dst_ipv6) => {
             let src_ipv6 = match src_addr {
@@ -694,15 +645,7 @@ pub fn udp_trace(
                 }
             };
             let if_name = net_info.inferred_interface.name.as_str();
-            udp_trace_ipv6(
-                dst_mac,
-                dst_ipv6,
-                src_mac,
-                src_ipv6,
-                send_interval,
-                if_name,
-                timeout,
-            )
+            udp_trace_ipv6(dst_mac, dst_ipv6, src_mac, src_ipv6, if_name, timeout)
         }
     }
 }

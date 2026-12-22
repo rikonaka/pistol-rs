@@ -70,8 +70,6 @@ pub enum PistolError {
     CanNotFoundNetInfo,
     #[error("netring error")]
     NetringError(#[from] netring::Error),
-    #[error("allocate a TX frame failed")]
-    AllocateTXFrameFailed,
 
     /* ROUTE ERROR */
     #[error("mac address parse error: {mac}")]

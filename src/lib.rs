@@ -302,115 +302,43 @@ pub const TOP_1000_UDP_PORTS: [u16; 1000] = [
     64680, 65000, 65129, 65389,
 ];
 
-/// The faster the sending speed,
-/// the larger possiblity of network congestion and packet loss.
+/// Used to set the rate of sending packets.
+/// When sending data, it will pass through the
+/// kernel Qdisc queue and the network card hardware TX queue.
+/// If too many packet data are filled at once,
+/// it may cause overflow in some queues of the data packets
+/// and result in their being discarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SendRate {
-    /// Not very stable, but the fastest sending speed, which may cause network congestion and packet loss.
+    /// In this mode, there will be no waiting and all data packets will be directly thrown into the queue at once, which has a very high possibility of losing 1% to 10% of the data packets.
     VeryFast,
-    /// The blance between sending speed and network congestion, which is the default sending speed.
+    /// Each time 1024 packets are sent, it requires that the kernel Qdisc queue and the network card hardware TX queue be larger than 4096 to avoid packet loss.
     Fast,
-    /// Very stable sending speed,
-    /// which may cause less network congestion and packet loss,
-    /// but may take more time to send the packets.
+    /// Each time 512 packets are sent, the default size of the kernel Qdisc queue is 1000, while the default size of the network card hardware TX queue ranges from 256 to 1024. This represents a relatively balanced sending scheme.
     Medium,
-    /// Very slow sending speed,
-    /// which is the most stable and causes the least network congestion and packet loss,
-    /// but takes the longest time to send the packets.
+    /// Send 256 packets at a time, ensuring that each packet is successfully sent.
     Slow,
-    /// Custom sending speed,
-    /// the first value is the sending window size,
-    /// which is the maximum number of packets that can be sent at once,
-    /// and the second value is the increment of the sending window size when the receiving rate is high,
-    /// which is the number of packets to increase the window size by when the receiving rate is above the threshold.
-    Custom(usize, usize),
+    /// Send 128 packets at a time, ensuring that each packet is successfully sent.
+    VerySlow,
+    /// Customizable options, adjust the sending rate according to your hardware performance.
+    Custom(usize),
 }
+
+const FAST_SEND_RATE: usize = 1024;
+const MEDIUM_SEND_RATE: usize = 512;
+const SLOW_SEND_RATE: usize = 256;
+const VERY_SLOW_SEND_RATE: usize = 128;
 
 impl SendRate {
-    fn default_value(&self) -> (usize, usize) {
+    fn value(&self) -> usize {
         match self {
-            SendRate::VeryFast => (20000, 500),
-            SendRate::Fast => (10000, 500),
-            SendRate::Medium => (5000, 250),
-            SendRate::Slow => (1000, 250),
-            SendRate::Custom(ws, wsi) => (*ws, *wsi),
+            SendRate::VeryFast => 0,
+            SendRate::Fast => FAST_SEND_RATE,
+            SendRate::Medium => MEDIUM_SEND_RATE,
+            SendRate::Slow => SLOW_SEND_RATE,
+            SendRate::VerySlow => VERY_SLOW_SEND_RATE,
+            SendRate::Custom(v) => *v,
         }
-    }
-}
-
-/// Avoid sending too many packets at once, which may cause network congestion and packet loss.
-const SEND_WINDOW_THRESHOLD_RATE: f64 = 0.98;
-
-struct SendWindow {
-    /// The current sending window size, which is the maximum number of packets that can be sent at once.
-    window_size: usize,
-    /// The increment of the sending window size when the receiving rate is high, which is the number of packets to increase the window size by when the receiving rate is above the threshold.
-    window_size_increment: usize,
-    /// The number of packets that have been sent in the current window.
-    current_send: usize,
-    /// The number of packets that have been sent in the last window, which is used to calculate the receiving rate.
-    last_send: usize,
-    /// Store the history of the sending window size for debugging and analysis purposes.
-    window_size_history: Vec<usize>,
-    /// Whether the sending window is limited by the receiving rate.
-    reach_bandwidth_limited: bool,
-}
-
-impl SendWindow {
-    fn new(speed: SendRate) -> Self {
-        let (window_size, window_size_increment) = speed.default_value();
-        Self {
-            window_size,
-            window_size_increment,
-            current_send: 0,
-            last_send: 0,
-            window_size_history: Vec::new(),
-            reach_bandwidth_limited: false,
-        }
-    }
-    /// Check whether the send window is full.
-    /// If it is, stop sending packets.
-    fn is_full(&mut self) -> bool {
-        if self.current_send >= self.window_size {
-            debug!(
-                "send window is full: current={}, window={}",
-                self.current_send, self.window_size
-            );
-            self.last_send = self.current_send;
-            self.current_send = 0;
-            true
-        } else {
-            self.current_send += 1;
-            false
-        }
-    }
-    /// Update the sending window size based on the number of packets sent and received.
-    fn update(&mut self, recved: usize) {
-        let recved_rate = if self.last_send > 0 {
-            recved as f64 / self.last_send as f64
-        } else {
-            0.0
-        };
-
-        if recved_rate > SEND_WINDOW_THRESHOLD_RATE && !self.reach_bandwidth_limited {
-            self.window_size_history.push(self.window_size);
-            self.window_size += self.window_size_increment;
-        } else {
-            if self.window_size_history.len() > 0 {
-                self.window_size = self.window_size_history[self.window_size_history.len() - 1];
-            }
-
-            self.reach_bandwidth_limited = true;
-        }
-
-        debug!(
-            "now window: {}, current send: {}, recved: {}, received rate: {:.2}%, reach bandwidth limited: {}",
-            self.window_size,
-            self.current_send,
-            recved,
-            recved_rate * 100.0,
-            self.reach_bandwidth_limited
-        );
     }
 }
 
@@ -427,7 +355,6 @@ impl Ord for LoopKey {
             (LoopKey::Ip(a), LoopKey::Ip(b)) => a.cmp(b),
             (LoopKey::Port(a), LoopKey::Port(b)) => a.cmp(b),
             (LoopKey::IpPort(a1, p1), LoopKey::IpPort(a2, p2)) => (a1, p1).cmp(&(a2, p2)),
-
             // the order of the three types is: Ip < Port < IpPort
             (LoopKey::Ip(_), LoopKey::Port(_)) => Ordering::Less,
             (LoopKey::Ip(_), LoopKey::IpPort(_, _)) => Ordering::Less,
@@ -544,7 +471,6 @@ struct PistolStream {
     l2_receiver_ready: bool,
     l2_receiver_ready_sleep: bool,
     l2_receiver_count: u64,
-    send_interval: u64, // ns
 }
 
 impl PistolStream {
@@ -557,7 +483,6 @@ impl PistolStream {
             l2_receiver_ready: false,
             l2_receiver_ready_sleep: false,
             l2_receiver_count: 0,
-            send_interval: 800000,
         }
     }
     // Netring version.
@@ -630,6 +555,7 @@ impl PistolStream {
         Ok(())
     }
     /// Netring version.
+    #[cfg(target_os = "linux")]
     fn run_receiver_fast(
         sender: Sender<Vec<Arc<[u8]>>>,
         filter: Option<BpfFilter>,
@@ -653,10 +579,9 @@ impl PistolStream {
             let sender = sender.clone();
             let filter = filter.clone();
             let s = s.clone();
-            let if_name = if_name.to_string();
             thread::spawn(move || {
                 debug!("start fast receiver for if_name: {}", iname);
-                let mut cap = match NetringCapture::builder().interface(&if_name).build() {
+                let mut cap = match NetringCapture::builder().interface(&iname).build() {
                     Ok(cap) => cap,
                     Err(e) => {
                         error!("create capture for {} error: {}", iname, e);
@@ -807,16 +732,9 @@ impl PistolStream {
     /// which includes initializing the layer2 sender,
     /// layer3 sender and receiver.
     /// Normal sender, normal receiver.
-    fn init(
-        &mut self,
-        filter: Option<String>,
-        if_name: &str,
-        send_interval: u64,
-    ) -> Result<(), PistolError> {
+    fn init(&mut self, filter: Option<String>, if_name: &str) -> Result<(), PistolError> {
         self.init_sender_layer2()?;
         self.init_sender_layer3()?;
-
-        self.send_interval = send_interval;
 
         let (sender, receiver) = unbounded::<Vec<Arc<[u8]>>>();
         self.l2_receiver = Some(receiver);
@@ -832,10 +750,9 @@ impl PistolStream {
 
         Ok(())
     }
-    /// Fast sender, fast receiver.
+    /// Fast sender, normal receiver.
     fn init_fast(&mut self, filter: Option<BpfFilter>, if_name: &str) -> Result<(), PistolError> {
         self.init_sender_layer3()?;
-        // for test
         self.init_sender_layer2_fast()?;
 
         let (sender, receiver) = unbounded::<Vec<Arc<[u8]>>>();
@@ -852,31 +769,10 @@ impl PistolStream {
 
         Ok(())
     }
-    /// Fast sender, normal receiver.
-    fn init_half(&mut self, filter: Option<String>, if_name: &str) -> Result<(), PistolError> {
-        self.init_sender_layer3()?;
-        self.init_sender_layer2_fast()?;
-
-        let (sender, receiver) = unbounded::<Vec<Arc<[u8]>>>();
-        self.l2_receiver = Some(receiver);
-
-        match Self::run_receiver(sender, filter, if_name) {
-            Ok(count) => {
-                self.l2_receiver_count = count;
-                self.l2_receiver_ready = true;
-                debug!("{count} receiver(s) is ready");
-            }
-            Err(e) => error!("init receiver error: {}", e),
-        }
-
-        Ok(())
-    }
     /// For some scenarios (flood attack), user may only want to send packets without receiving packets,
-    fn init_without_receiver(&mut self, send_interval: u64) -> Result<(), PistolError> {
+    fn init_without_receiver(&mut self) -> Result<(), PistolError> {
         self.init_sender_layer2()?;
         self.init_sender_layer3()?;
-
-        self.send_interval = send_interval;
 
         Ok(())
     }
@@ -904,6 +800,7 @@ impl PistolStream {
         }
         Ok(matched_packets)
     }
+    #[cfg(target_os = "linux")]
     fn send_packet_fast(&mut self, input: SendPacketParam) -> Result<(), PistolError> {
         loop {
             // Avoid sending packets before the receiver is ready,
@@ -1046,12 +943,17 @@ impl PistolStream {
                     for _ in 0..retransmit {
                         let free_slots = inj.available_slots();
                         if free_slots == 0 {
-                            println!("环形队列已满，无法继续发包");
+                            error!("slots is full now");
+                        } else {
+                            // debug!("free slots is {free_slots}");
                         }
 
                         let mut slot = match inj.allocate(buff.len()) {
                             Some(s) => s,
-                            None => return Err(PistolError::AllocateTXFrameFailed),
+                            None => {
+                                error!("slot allocate failed");
+                                break;
+                            }
                         };
 
                         slot.data_mut()[..buff.len()].copy_from_slice(&buff);
@@ -1221,7 +1123,6 @@ impl PistolStream {
             }
         }
 
-        thread::sleep(Duration::from_nanos(self.send_interval));
         Ok(())
     }
 }
@@ -1233,7 +1134,6 @@ pub struct Pistol {
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
-    send_interval: u64, // nanos
     ready_logger: bool,
 }
 
@@ -1245,7 +1145,6 @@ impl Default for Pistol {
             timeout: Duration::from_secs_f32(1.0), // default timeout is 1.0
             max_retries: 2,                        // default max_retries is 2
             send_rate: SendRate::Medium,           // default send speed is medium
-            send_interval: 800_000,                // default send interval is 800k ns
             ready_logger: false,
         }
     }
@@ -1264,14 +1163,6 @@ impl Pistol {
     /// Get the interface name for sending and receiving data.
     pub fn get_interface(&self) -> String {
         self.if_name.clone()
-    }
-    /// Set the interval between each packet send.
-    pub fn set_send_interval(&mut self, send_interval: u64) {
-        self.send_interval = send_interval;
-    }
-    /// Get the interval between each packet send.
-    pub fn get_send_interval(&self) -> u64 {
-        self.send_interval
     }
     /// Set log level for tracing.
     pub fn set_log_level(&mut self, log_level: &str) {
@@ -1403,7 +1294,6 @@ impl Pistol {
         self.init_logger();
         scan::mac_scan(
             targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1418,13 +1308,7 @@ impl Pistol {
         dst_ipv4: Ipv4Addr,
     ) -> Result<(Vec<MacAddr>, Duration), PistolError> {
         self.init_logger();
-        scan::arp_scan_raw(
-            dst_ipv4,
-            self.send_interval,
-            &self.if_name,
-            self.timeout,
-            self.max_retries,
-        )
+        scan::arp_scan_raw(dst_ipv4, &self.if_name, self.timeout, self.max_retries)
     }
     /// The raw version of ndp_ns_scan function.
     /// It sends an NDP Neighbor Solicitation to the target IPv6 address and waits for a reply.
@@ -1435,13 +1319,7 @@ impl Pistol {
         dst_ipv6: Ipv6Addr,
     ) -> Result<(Vec<MacAddr>, Duration), PistolError> {
         self.init_logger();
-        scan::ndp_ns_scan_raw(
-            dst_ipv6,
-            self.send_interval,
-            &self.if_name,
-            self.timeout,
-            self.max_retries,
-        )
+        scan::ndp_ns_scan_raw(dst_ipv6, &self.if_name, self.timeout, self.max_retries)
     }
     /// TCP ACK Scan.
     /// This scan is different than the others discussed so far in
@@ -1456,14 +1334,12 @@ impl Pistol {
         self.init_logger();
         let (targets, dur) = PortScanTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = scan::tcp_ack_scan(
             targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1490,12 +1366,10 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = scan::tcp_ack_scan(
             vec![target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1596,14 +1470,12 @@ impl Pistol {
         self.init_logger();
         let (net_infos, dur) = PortScanTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = scan::tcp_fin_scan(
             net_infos,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1629,12 +1501,10 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = scan::tcp_fin_scan(
             vec![scan_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1657,14 +1527,12 @@ impl Pistol {
         self.init_logger();
         let (scan_targets, dur) = PortScanTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = scan::tcp_maimon_scan(
             scan_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1690,12 +1558,10 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = scan::tcp_maimon_scan(
             vec![scan_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1721,14 +1587,12 @@ impl Pistol {
         self.init_logger();
         let (scan_targets, dur) = PortScanTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = scan::tcp_null_scan(
             scan_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1754,12 +1618,10 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = scan::tcp_null_scan(
             vec![scan_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1830,14 +1692,12 @@ impl Pistol {
         self.init_logger();
         let (scan_targets, dur) = PortScanTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = scan::tcp_syn_scan(
             scan_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1863,12 +1723,10 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = scan::tcp_syn_scan(
             vec![scan_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1877,24 +1735,31 @@ impl Pistol {
         ret.layer2_cost = dur;
         Ok(ret)
     }
-    /// Performance optimization test.
+    /// Used to test how many data packets can be sent at once without packet loss.
     pub fn tcp_send_test(
         &mut self,
         dst_addr: IpAddr,
-        dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
+        send_count: usize,
+        use_netring: bool,
     ) -> Result<(), PistolError> {
         self.init_logger();
+        let dst_port = 65535; // fake port
         let (scan_target, _dur) = PortScanTargetWithNetInfo::infer_single(
             dst_addr,
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
-        scan::tcp_send_test(scan_target, &self.if_name, self.timeout, self.max_retries)?;
+        scan::tcp_send_test(
+            scan_target,
+            &self.if_name,
+            self.timeout,
+            send_count,
+            use_netring,
+        )?;
         Ok(())
     }
     /// TCP Window Scan.
@@ -1913,14 +1778,12 @@ impl Pistol {
         self.init_logger();
         let (scan_targets, dur) = PortScanTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = scan::tcp_window_scan(
             scan_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1946,12 +1809,10 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = scan::tcp_window_scan(
             vec![scan_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -1971,14 +1832,12 @@ impl Pistol {
         self.init_logger();
         let (scan_targets, dur) = PortScanTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = scan::tcp_xmas_scan(
             scan_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2004,12 +1863,10 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = scan::tcp_xmas_scan(
             vec![scan_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2034,14 +1891,12 @@ impl Pistol {
         self.init_logger();
         let (scan_targets, dur) = PortScanTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = scan::udp_scan(
             scan_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2068,12 +1923,10 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = scan::udp_scan(
             vec![scan_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2105,14 +1958,12 @@ impl Pistol {
         self.init_logger();
         let (ping_targets, dur) = PingTargetWithNetInfo::infer_icmp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = ping::icmp_address_mask_ping(
             ping_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2131,15 +1982,10 @@ impl Pistol {
         src_addr: Option<IpAddr>,
     ) -> Result<HostPings, PistolError> {
         self.init_logger();
-        let (ping_target, dur) = PingTargetWithNetInfo::infer_icmp_single(
-            dst_addr,
-            src_addr,
-            self.send_interval,
-            self.timeout,
-        )?;
+        let (ping_target, dur) =
+            PingTargetWithNetInfo::infer_icmp_single(dst_addr, src_addr, self.timeout)?;
         let mut ret = ping::icmp_address_mask_ping(
             vec![ping_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2162,14 +2008,12 @@ impl Pistol {
         self.init_logger();
         let (ping_targets, dur) = PingTargetWithNetInfo::infer_icmp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = ping::icmp_echo_ping(
             ping_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2188,15 +2032,10 @@ impl Pistol {
         src_addr: Option<IpAddr>,
     ) -> Result<HostPings, PistolError> {
         self.init_logger();
-        let (ping_target, dur) = PingTargetWithNetInfo::infer_icmp_single(
-            dst_addr,
-            src_addr,
-            self.send_interval,
-            self.timeout,
-        )?;
+        let (ping_target, dur) =
+            PingTargetWithNetInfo::infer_icmp_single(dst_addr, src_addr, self.timeout)?;
         let mut ret = ping::icmp_echo_ping(
             vec![ping_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2225,14 +2064,12 @@ impl Pistol {
         self.init_logger();
         let (ping_targets, dur) = PingTargetWithNetInfo::infer_icmp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = ping::icmp_timestamp_ping(
             ping_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2256,15 +2093,10 @@ impl Pistol {
             Some(ipv4) => Some(IpAddr::V4(ipv4)),
             None => None,
         };
-        let (ping_target, dur) = PingTargetWithNetInfo::infer_icmp_single(
-            dst_addr,
-            src_addr,
-            self.send_interval,
-            self.timeout,
-        )?;
+        let (ping_target, dur) =
+            PingTargetWithNetInfo::infer_icmp_single(dst_addr, src_addr, self.timeout)?;
         let mut ret = ping::icmp_timestamp_ping(
             vec![ping_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2288,14 +2120,12 @@ impl Pistol {
         self.init_logger();
         let (ping_targets, dur) = PingTargetWithNetInfo::infer_icmp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = ping::icmpv6_ping(
             ping_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2312,14 +2142,12 @@ impl Pistol {
         self.init_logger();
         let (ping_targets, dur) = PingTargetWithNetInfo::infer_xxp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = ping::tcp_ack_ping(
             ping_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2346,12 +2174,10 @@ impl Pistol {
             vec![dst_port],
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = ping::tcp_ack_ping(
             vec![ping_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2368,14 +2194,12 @@ impl Pistol {
         self.init_logger();
         let (ping_targets, dur) = PingTargetWithNetInfo::infer_xxp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = ping::tcp_syn_ping(
             ping_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2402,12 +2226,10 @@ impl Pistol {
             vec![dst_port],
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = ping::tcp_syn_ping(
             vec![ping_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2424,14 +2246,12 @@ impl Pistol {
         self.init_logger();
         let (ping_targets, dur) = PingTargetWithNetInfo::infer_xxp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = ping::udp_ping(
             ping_targets,
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2458,12 +2278,10 @@ impl Pistol {
             vec![dst_port],
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = ping::udp_ping(
             vec![ping_target],
-            self.send_interval,
             &self.if_name,
             self.timeout,
             self.max_retries,
@@ -2484,13 +2302,9 @@ impl Pistol {
         src_addr: Option<IpAddr>,
     ) -> Result<Trace, PistolError> {
         self.init_logger();
-        let (trace_target, dur) = TraceTargetWithNetInfo::infer_icmp_single(
-            dst_addr,
-            src_addr,
-            self.send_interval,
-            self.timeout,
-        )?;
-        let mut ret = trace::icmp_trace(trace_target, self.send_interval, self.timeout)?;
+        let (trace_target, dur) =
+            TraceTargetWithNetInfo::infer_icmp_single(dst_addr, src_addr, self.timeout)?;
+        let mut ret = trace::icmp_trace(trace_target, self.timeout)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2512,10 +2326,9 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
-        let mut ret = trace::syn_trace(trace_target, self.send_interval, self.timeout)?;
+        let mut ret = trace::syn_trace(trace_target, self.timeout)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2537,10 +2350,9 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
-        let mut ret = trace::udp_trace(trace_target, self.send_interval, self.timeout)?;
+        let mut ret = trace::udp_trace(trace_target, self.timeout)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2567,18 +2379,11 @@ impl Pistol {
         self.init_logger();
         let (flood_targets, dur) = FloodTargetWithNetInfo::infer_icmp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
-        let mut ret = flood::icmp_flood(
-            flood_targets,
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::icmp_flood(flood_targets, retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2593,19 +2398,9 @@ impl Pistol {
         fake_src: bool,
     ) -> Result<Floods, PistolError> {
         self.init_logger();
-        let (flood_target, dur) = FloodTargetWithNetInfo::infer_icmp_single(
-            dst_addr,
-            src_addr,
-            self.send_interval,
-            self.timeout,
-        )?;
-        let mut ret = flood::icmp_flood(
-            vec![flood_target],
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let (flood_target, dur) =
+            FloodTargetWithNetInfo::infer_icmp_single(dst_addr, src_addr, self.timeout)?;
+        let mut ret = flood::icmp_flood(vec![flood_target], retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2631,18 +2426,11 @@ impl Pistol {
         self.init_logger();
         let (flood_targets, dur) = FloodTargetWithNetInfo::infer_xxp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
-        let mut ret = flood::tcp_ack_flood(
-            flood_targets,
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::tcp_ack_flood(flood_targets, retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2664,16 +2452,9 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
-        let mut ret = flood::tcp_ack_flood(
-            vec![flood_target],
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::tcp_ack_flood(vec![flood_target], retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2700,18 +2481,11 @@ impl Pistol {
         self.init_logger();
         let (flood_targets, dur) = FloodTargetWithNetInfo::infer_xxp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
-        let mut ret = flood::tcp_ack_psh_flood(
-            flood_targets,
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::tcp_ack_psh_flood(flood_targets, retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2734,16 +2508,9 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
-        let mut ret = flood::tcp_ack_psh_flood(
-            vec![flood_target],
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::tcp_ack_psh_flood(vec![flood_target], retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2762,18 +2529,11 @@ impl Pistol {
         self.init_logger();
         let (flood_target, dur) = FloodTargetWithNetInfo::infer_xxp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
-        let mut ret = flood::tcp_syn_flood(
-            flood_target,
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::tcp_syn_flood(flood_target, retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2795,16 +2555,9 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
-        let mut ret = flood::tcp_syn_flood(
-            vec![flood_target],
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::tcp_syn_flood(vec![flood_target], retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2824,18 +2577,11 @@ impl Pistol {
         self.init_logger();
         let (flood_targets, dur) = FloodTargetWithNetInfo::infer_xxp_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
-        let mut ret = flood::udp_flood(
-            flood_targets,
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::udp_flood(flood_targets, retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2857,16 +2603,9 @@ impl Pistol {
             dst_port,
             src_addr,
             src_port,
-            self.send_interval,
             self.timeout,
         )?;
-        let mut ret = flood::udp_flood(
-            vec![flood_target],
-            self.send_interval,
-            retransmit,
-            repeat,
-            fake_src,
-        )?;
+        let mut ret = flood::udp_flood(vec![flood_target], retransmit, repeat, fake_src)?;
         ret.layer2_cost = dur;
         Ok(ret)
     }
@@ -2893,14 +2632,12 @@ impl Pistol {
         self.init_logger();
         let (detect_targets, dur) = OsDetectTargetWithNetInfo::infer_multi(
             targets,
-            self.send_interval,
             self.timeout,
             self.max_retries,
             self.send_rate,
         )?;
         let mut ret = os::os_detect(
             detect_targets,
-            self.send_interval,
             threads,
             self.timeout,
             self.max_retries,
@@ -2930,12 +2667,10 @@ impl Pistol {
             dst_closed_tcp_port,
             dst_closed_udp_port,
             src_addr,
-            self.send_interval,
             self.timeout,
         )?;
         let mut ret = os::os_detect(
             vec![detect_target],
-            self.send_interval,
             1,
             self.timeout,
             self.max_retries,
@@ -3233,7 +2968,6 @@ struct PortScanTargetWithNetInfo {
 impl PortScanTargetWithNetInfo {
     fn infer_multi(
         targets: &[PortScanTarget],
-        send_interval: u64,
         timeout: Duration,
         max_retries: usize,
         send_rate: SendRate,
@@ -3246,13 +2980,7 @@ impl PortScanTargetWithNetInfo {
             infer_targets.push((t.dst_addr, t.src_addr));
         }
 
-        let nis = infer_net_info_multi(
-            &infer_targets,
-            send_interval,
-            timeout,
-            max_retries,
-            send_rate,
-        )?;
+        let nis = infer_net_info_multi(&infer_targets, timeout, max_retries, send_rate)?;
 
         for t in targets {
             if let Some(n) = nis.get(&t.dst_addr) {
@@ -3272,11 +3000,10 @@ impl PortScanTargetWithNetInfo {
         dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
-        send_interval: u64,
         timeout: Duration,
     ) -> Result<(Self, Duration), PistolError> {
         let start = Instant::now();
-        if let Some(net_info) = infer_net_info(dst_addr, src_addr, send_interval, timeout)? {
+        if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
                 dst_ports: vec![dst_port],
@@ -3522,7 +3249,6 @@ pub(crate) struct PingTargetWithNetInfo {
 impl PingTargetWithNetInfo {
     fn infer_icmp_multi(
         targets: &[IcmpPingTarget],
-        send_interval: u64,
         timeout: Duration,
         max_retries: usize,
         send_rate: SendRate,
@@ -3535,13 +3261,7 @@ impl PingTargetWithNetInfo {
             infer_targets.push((t.dst_addr, t.src_addr));
         }
 
-        let nis = infer_net_info_multi(
-            &infer_targets,
-            send_interval,
-            timeout,
-            max_retries,
-            send_rate,
-        )?;
+        let nis = infer_net_info_multi(&infer_targets, timeout, max_retries, send_rate)?;
 
         for t in targets {
             if let Some(n) = nis.get(&t.dst_addr) {
@@ -3558,7 +3278,6 @@ impl PingTargetWithNetInfo {
     }
     fn infer_xxp_multi(
         targets: &[XxpPingTarget],
-        send_interval: u64,
         timeout: Duration,
         max_retries: usize,
         send_rate: SendRate,
@@ -3571,13 +3290,7 @@ impl PingTargetWithNetInfo {
             infer_targets.push((t.dst_addr, t.src_addr));
         }
 
-        let nis = infer_net_info_multi(
-            &infer_targets,
-            send_interval,
-            timeout,
-            max_retries,
-            send_rate,
-        )?;
+        let nis = infer_net_info_multi(&infer_targets, timeout, max_retries, send_rate)?;
 
         for t in targets {
             if let Some(n) = nis.get(&t.dst_addr) {
@@ -3595,11 +3308,10 @@ impl PingTargetWithNetInfo {
     fn infer_icmp_single(
         dst_addr: IpAddr,
         src_addr: Option<IpAddr>,
-        send_interval: u64,
         timeout: Duration,
     ) -> Result<(Self, Duration), PistolError> {
         let start = Instant::now();
-        if let Some(net_info) = infer_net_info(dst_addr, src_addr, send_interval, timeout)? {
+        if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
                 dst_ports: vec![],
@@ -3616,11 +3328,10 @@ impl PingTargetWithNetInfo {
         dst_ports: Vec<u16>,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
-        send_interval: u64,
         timeout: Duration,
     ) -> Result<(Self, Duration), PistolError> {
         let start = Instant::now();
-        if let Some(net_info) = infer_net_info(dst_addr, src_addr, send_interval, timeout)? {
+        if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
                 dst_ports,
@@ -3870,11 +3581,10 @@ impl TraceTargetWithNetInfo {
         dst_port: Option<u16>,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
-        send_interval: u64,
         timeout: Duration,
     ) -> Result<(Self, Duration), PistolError> {
         let start = Instant::now();
-        if let Some(net_info) = infer_net_info(dst_addr, src_addr, send_interval, timeout)? {
+        if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
                 dst_port,
@@ -3889,11 +3599,10 @@ impl TraceTargetWithNetInfo {
     fn infer_icmp_single(
         dst_addr: IpAddr,
         src_addr: Option<IpAddr>,
-        send_interval: u64,
         timeout: Duration,
     ) -> Result<(Self, Duration), PistolError> {
         let start = Instant::now();
-        if let Some(net_info) = infer_net_info(dst_addr, src_addr, send_interval, timeout)? {
+        if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
                 dst_port: None,
@@ -4140,7 +3849,6 @@ pub(crate) struct FloodTargetWithNetInfo {
 impl FloodTargetWithNetInfo {
     fn infer_xxp_multi(
         targets: &[XxpFloodTarget],
-        send_interval: u64,
         timeout: Duration,
         max_retries: usize,
         send_rate: SendRate,
@@ -4153,13 +3861,7 @@ impl FloodTargetWithNetInfo {
             infer_targets.push((t.dst_addr, t.src_addr));
         }
 
-        let nis = infer_net_info_multi(
-            &infer_targets,
-            send_interval,
-            timeout,
-            max_retries,
-            send_rate,
-        )?;
+        let nis = infer_net_info_multi(&infer_targets, timeout, max_retries, send_rate)?;
 
         for t in targets {
             if let Some(n) = nis.get(&t.dst_addr) {
@@ -4176,7 +3878,6 @@ impl FloodTargetWithNetInfo {
     }
     fn infer_icmp_multi(
         targets: &[IcmpFloodTarget],
-        send_interval: u64,
         timeout: Duration,
         max_retries: usize,
         send_rate: SendRate,
@@ -4189,13 +3890,7 @@ impl FloodTargetWithNetInfo {
             infer_targets.push((t.dst_addr, t.src_addr));
         }
 
-        let nis = infer_net_info_multi(
-            &infer_targets,
-            send_interval,
-            timeout,
-            max_retries,
-            send_rate,
-        )?;
+        let nis = infer_net_info_multi(&infer_targets, timeout, max_retries, send_rate)?;
 
         for t in targets {
             if let Some(n) = nis.get(&t.dst_addr) {
@@ -4215,11 +3910,10 @@ impl FloodTargetWithNetInfo {
         dst_port: Option<u16>,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
-        send_interval: u64,
         timeout: Duration,
     ) -> Result<(Self, Duration), PistolError> {
         let start = Instant::now();
-        if let Some(net_info) = infer_net_info(dst_addr, src_addr, send_interval, timeout)? {
+        if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
                 dst_port,
@@ -4234,11 +3928,10 @@ impl FloodTargetWithNetInfo {
     fn infer_icmp_single(
         dst_addr: IpAddr,
         src_addr: Option<IpAddr>,
-        send_interval: u64,
         timeout: Duration,
     ) -> Result<(Self, Duration), PistolError> {
         let start = Instant::now();
-        if let Some(net_info) = infer_net_info(dst_addr, src_addr, send_interval, timeout)? {
+        if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
                 dst_port: None,
@@ -4287,7 +3980,6 @@ pub(crate) struct OsDetectTargetWithNetInfo {
 impl OsDetectTargetWithNetInfo {
     fn infer_multi(
         targets: &[OsDetectTarget],
-        send_interval: u64,
         timeout: Duration,
         max_retries: usize,
         send_rate: SendRate,
@@ -4300,13 +3992,7 @@ impl OsDetectTargetWithNetInfo {
             infer_targets.push((t.dst_addr, None));
         }
 
-        let nis = infer_net_info_multi(
-            &infer_targets,
-            send_interval,
-            timeout,
-            max_retries,
-            send_rate,
-        )?;
+        let nis = infer_net_info_multi(&infer_targets, timeout, max_retries, send_rate)?;
 
         for t in targets {
             if let Some(n) = nis.get(&t.dst_addr) {
@@ -4328,11 +4014,10 @@ impl OsDetectTargetWithNetInfo {
         dst_closed_tcp_port: u16,
         dst_closed_udp_port: u16,
         src_addr: Option<IpAddr>,
-        send_interval: u64,
         timeout: Duration,
     ) -> Result<(Self, Duration), PistolError> {
         let start = Instant::now();
-        if let Some(net_info) = infer_net_info(dst_addr, src_addr, send_interval, timeout)? {
+        if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
                 dst_open_tcp_port,
@@ -4384,19 +4069,12 @@ mod tests {
     #[test]
     fn test_net_info_detect() {
         let targets = IcmpPingTarget::from_subnet("192.168.5.0/24", None).unwrap();
-        let send_interval = 8_000;
-        // let send_interval = 800_000;
         let timeout = Duration::from_millis(50);
         let max_retries = 2;
         let send_rate = SendRate::Medium;
-        let (ping_targets, cost) = PingTargetWithNetInfo::infer_icmp_multi(
-            &targets,
-            send_interval,
-            timeout,
-            max_retries,
-            send_rate,
-        )
-        .unwrap();
+        let (ping_targets, cost) =
+            PingTargetWithNetInfo::infer_icmp_multi(&targets, timeout, max_retries, send_rate)
+                .unwrap();
         println!(
             "ping_targets len: {}, cost: {:.2}s",
             ping_targets.len(),
@@ -4540,23 +4218,6 @@ mod tests {
         println!("{:?}({:.2}s)", mac, rtt.as_secs_f32());
     }
     #[test]
-    fn test_tcp_send_test() {
-        let mut pistol = Pistol::new();
-        pistol.set_max_retries(1);
-        pistol.set_timeout(3.5);
-        pistol.set_log_level("debug");
-        pistol.set_interface("ens33");
-
-        let dst_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131));
-        let dst_port = 22;
-        let src_addr = None;
-        let src_port = None;
-
-        pistol
-            .tcp_send_test(dst_addr, dst_port, src_addr, src_port)
-            .unwrap();
-    }
-    #[test]
     fn test_tcp_syn_scan() {
         let mut pistol = Pistol::new();
         pistol.set_max_retries(2);
@@ -4595,14 +4256,15 @@ mod tests {
     #[test]
     fn test_tcp_syn_scan_many_ports() {
         let mut pistol = Pistol::new();
-        pistol.set_max_retries(1);
-        pistol.set_timeout(0.5);
-        pistol.set_send_interval(1000_000);
-        // pistol.set_log_level("debug");
+        pistol.set_max_retries(2);
+        pistol.set_timeout(1.0);
+        // pistol.set_send_rate(SendRate::Fast);
+        pistol.set_send_rate(SendRate::Custom(10240));
+        pistol.set_log_level("debug");
 
         let src_ipv4 = None;
         let src_port = None;
-        let dst_ports: Vec<u16> = (22..10240).collect();
+        let dst_ports: Vec<u16> = (1..10240).collect();
         // let dst_ports: Vec<u16> = (22..1024).collect();
         let targets = vec![PortScanTarget::new(
             IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131)),
@@ -5007,5 +4669,41 @@ OS:0accc0000%ST=1.0802%RT=1.0814)EXTRA(FL=12345)
         let threads = 8;
         let ret = pistol.vs_scan(&[target], threads, intensity).unwrap();
         println!("{}", ret);
+    }
+    #[test]
+    fn test_tcp_send_test() {
+        // netring
+        // 100 - 100 recved
+        // 125 - 125 recved
+        // 150 - 150 recved
+        // 250 - 250 recved
+        // 500 - 500 recved
+        // 1000 - 1000 recved
+        // 2000 - 2000 recved
+
+        // libpnet
+        // 100 - 100 recved
+        // 200 - 200 recved
+        // 300 - 300 recved
+        // 400 - 396 recved
+        // 500 - 495 recved
+        // 1000 - 996 recved
+        // 2000 - 1987 recved
+
+        let mut pistol = Pistol::new();
+        pistol.set_max_retries(1);
+        pistol.set_timeout(3.5);
+        pistol.set_log_level("debug");
+        pistol.set_interface("ens33");
+
+        let dst_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131));
+        let src_addr = None;
+        let src_port = None;
+        let send_count = 2000;
+        let use_netring = false;
+
+        pistol
+            .tcp_send_test(dst_addr, src_addr, src_port, send_count, use_netring)
+            .unwrap();
     }
 }

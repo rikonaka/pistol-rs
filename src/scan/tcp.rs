@@ -58,6 +58,95 @@ const ICMP_RESPONSE_CODES: [IcmpCode; 6] = [
     IcmpCode(13), // communication administratively prohibited
 ];
 
+pub(crate) fn build_test_packet(
+    dst_ipv4: Ipv4Addr,
+    dst_port: u16,
+    src_ipv4: Ipv4Addr,
+    src_port: u16,
+) -> Result<(Arc<[u8]>, Vec<Arc<PacketFilter>>), PistolError> {
+    let mut rng = rand::rng();
+    // ip header
+    let mut ip_buff = [0u8; IPV4_HEADER_SIZE + TCP_HEADER_SIZE + TCP_DATA_SIZE];
+    let mut ip_header = match MutableIpv4Packet::new(&mut ip_buff) {
+        Some(p) => p,
+        None => {
+            return Err(PistolError::BuildPacketError {
+                location: Location::caller().to_string(),
+            });
+        }
+    };
+    ip_header.set_version(4);
+    ip_header.set_header_length(5);
+    ip_header.set_source(src_ipv4);
+    ip_header.set_destination(dst_ipv4);
+    ip_header.set_total_length((IPV4_HEADER_SIZE + TCP_HEADER_SIZE + TCP_DATA_SIZE) as u16);
+    let id = rng.random();
+    ip_header.set_identification(id);
+    ip_header.set_flags(Ipv4Flags::DontFragment);
+    ip_header.set_ttl(TTL);
+    ip_header.set_next_level_protocol(IpNextHeaderProtocols::Tcp);
+    let c = ipv4::checksum(&ip_header.to_immutable());
+    ip_header.set_checksum(c);
+
+    // tcp header
+    let mut tcp_header = match MutableTcpPacket::new(&mut ip_buff[IPV4_HEADER_SIZE..]) {
+        Some(p) => p,
+        None => {
+            return Err(PistolError::BuildPacketError {
+                location: Location::caller().to_string(),
+            });
+        }
+    };
+    tcp_header.set_source(src_port);
+    tcp_header.set_destination(dst_port);
+    tcp_header.set_sequence(rng.random());
+    tcp_header.set_acknowledgement(rng.random());
+    tcp_header.set_reserved(0);
+    tcp_header.set_flags(TcpFlags::SYN);
+    tcp_header.set_urgent_ptr(0);
+    tcp_header.set_window(1028);
+    tcp_header.set_data_offset(5);
+    let checksum = tcp::ipv4_checksum(&tcp_header.to_immutable(), &src_ipv4, &dst_ipv4);
+    tcp_header.set_checksum(checksum);
+
+    let layer3 = Layer3Filter {
+        name: String::from("tcp syn scan layer3"),
+        layer2: None,
+        src_addr: Some(dst_ipv4.into()),
+        dst_addr: Some(src_ipv4.into()),
+    };
+    let layer4_tcp_udp = Layer4FilterTcpUdp {
+        name: String::from("tcp syn scan tcp_udp"),
+        layer3: Some(layer3.clone()),
+        src_port: Some(dst_port),
+        dst_port: Some(src_port),
+        flag: None,
+    };
+    // set the icmp payload matchs
+    let payload_ip = PayloadMatchIp {
+        src_addr: Some(src_ipv4.into()),
+        dst_addr: Some(dst_ipv4.into()),
+    };
+    let payload_tcpudp = PayloadMatchTcpUdp {
+        layer3: Some(payload_ip),
+        src_port: Some(src_port),
+        dst_port: Some(dst_port),
+    };
+    let payload = PayloadMatch::PayloadMatchTcpUdp(payload_tcpudp);
+    let layer4_icmp = Layer4FilterIcmp {
+        name: String::from("tcp syn scan icmp"),
+        layer3: Some(layer3),
+        icmp_type: None,
+        icmp_code: None,
+        payload: Some(payload),
+    };
+    let filter_1 = Arc::new(PacketFilter::Layer4FilterTcpUdp(layer4_tcp_udp));
+    let filter_2 = Arc::new(PacketFilter::Layer4FilterIcmp(layer4_icmp));
+
+    let ip_buff = Arc::new(ip_buff);
+    Ok((ip_buff, vec![filter_1, filter_2]))
+}
+
 pub(crate) fn build_syn_scan_packet(
     dst_ipv4: Ipv4Addr,
     dst_port: u16,

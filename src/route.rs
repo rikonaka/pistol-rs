@@ -194,13 +194,12 @@ pub(crate) fn infer_interface(
 
 fn detect_mac(
     dst_addr: IpAddr,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
 ) -> Result<Option<MacAddr>, PistolError> {
     match dst_addr {
         IpAddr::V4(d4) => {
-            let (macs, _dur) = arp_scan_raw(d4, send_interval, if_name, timeout, 2)?;
+            let (macs, _dur) = arp_scan_raw(d4, if_name, timeout, 2)?;
             if macs.len() > 0 {
                 Ok(Some(macs[0]))
             } else {
@@ -209,7 +208,7 @@ fn detect_mac(
             }
         }
         IpAddr::V6(d6) => {
-            let (macs, _dur) = ndp_ra_scan_raw(d6, send_interval, if_name, timeout, 2)?;
+            let (macs, _dur) = ndp_ra_scan_raw(d6, if_name, timeout, 2)?;
             if macs.len() > 0 {
                 Ok(Some(macs[0]))
             } else {
@@ -245,7 +244,6 @@ struct InferIntermediate {
 
 pub(crate) fn infer_net_info_multi(
     infer_targets: &[(IpAddr, Option<IpAddr>)],
-    send_interval: u64,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
@@ -388,14 +386,7 @@ pub(crate) fn infer_net_info_multi(
     let mut ip_mac_hm = HashMap::new();
     // scan all host here instead of scan individul
     for (if_name, targets) in &pending_mac_scan_targets {
-        let mac_scan_ret = mac_scan(
-            targets,
-            send_interval,
-            if_name,
-            timeout,
-            max_retries,
-            send_rate,
-        )?;
+        let mac_scan_ret = mac_scan(targets, if_name, timeout, max_retries, send_rate)?;
 
         for r in mac_scan_ret.mac_reports {
             let dst = r.addr;
@@ -458,7 +449,6 @@ pub(crate) fn infer_net_info_multi(
 pub(crate) fn infer_net_info(
     dst: IpAddr,
     src: Option<IpAddr>,
-    send_interval: u64,
     timeout: Duration,
 ) -> Result<Option<NetInfo>, PistolError> {
     let start = Instant::now();
@@ -504,7 +494,7 @@ pub(crate) fn infer_net_info(
                         None => {
                             // send arp(ipv4) or ndp(ipv6) to get the mac address of the gateway
                             is_cached = false;
-                            match detect_mac(*route_addr, send_interval, if_name, timeout)? {
+                            match detect_mac(*route_addr, if_name, timeout)? {
                                 Some(mac) => mac,
                                 None => return Ok(None),
                             }
@@ -523,7 +513,7 @@ pub(crate) fn infer_net_info(
                 None => {
                     // send arp(ipv4) or ndp(ipv6) to get the mac address of the destination
                     is_cached = false;
-                    match detect_mac(dst, send_interval, if_name, timeout)? {
+                    match detect_mac(dst, if_name, timeout)? {
                         Some(mac) => mac,
                         None => return Ok(None),
                     }
@@ -594,9 +584,8 @@ mod tests {
         // let dst = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 78));
         let dst = IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131));
         let src = None;
-        let send_interval = 800_000;
         let timeout = Duration::from_secs_f32(1.0);
-        match infer_net_info(dst, src, send_interval, timeout).unwrap() {
+        match infer_net_info(dst, src, timeout).unwrap() {
             Some(infer_result) => {
                 println!(
                     "infer result: {}, elapsed: {:?}",

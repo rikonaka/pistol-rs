@@ -223,7 +223,6 @@ pub(crate) fn get_scan_line(
     dst_closed_udp_port: u16,
     src_mac: MacAddr,
     src_addr: IpAddr,
-    send_interval: u64,
     interface: NetworkInterface,
     timeout: Duration,
     good_results: bool,
@@ -294,7 +293,7 @@ pub(crate) fn get_scan_line(
             dst_port: None,
             src_port: None,
         };
-        let trace = icmp_trace(trace_target, send_interval, timeout)?;
+        let trace = icmp_trace(trace_target, timeout)?;
         trace.hops
     };
 
@@ -373,16 +372,11 @@ fn send_seq_probes(
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
     if_name: &str,
-    send_interval: u64,
     timeout: Duration,
     max_retries: usize,
 ) -> Result<SEQRR, PistolError> {
     let mut stream = PistolStream::new();
-    stream.init(
-        Some(format!("host {} and tcp", dst_ipv4)),
-        if_name,
-        send_interval,
-    )?;
+    stream.init(Some(format!("host {} and tcp", dst_ipv4)), if_name)?;
 
     let src_port_start = random_port_range(1000, 6540);
     let mut src_ports = HashMap::new();
@@ -538,16 +532,11 @@ fn send_ie_probes(
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
     if_name: &str,
-    send_interval: u64,
     timeout: Duration,
     max_retries: usize,
 ) -> Result<IERR, PistolError> {
     let mut stream = PistolStream::new();
-    stream.init(
-        Some(format!("host {} and icmp", dst_ipv4)),
-        if_name,
-        send_interval,
-    )?;
+    stream.init(Some(format!("host {} and icmp", dst_ipv4)), if_name)?;
 
     let mut rng = rand::rng();
     let id_1 = rng.random();
@@ -668,16 +657,11 @@ fn send_ecn_probe(
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
     if_name: &str,
-    send_interval: u64,
     timeout: Duration,
     max_retries: usize,
 ) -> Result<ECNRR, PistolError> {
     let mut stream = PistolStream::new();
-    stream.init(
-        Some(format!("host {} and tcp", dst_ipv4)),
-        if_name,
-        send_interval,
-    )?;
+    stream.init(Some(format!("host {} and tcp", dst_ipv4)), if_name)?;
 
     let src_port = random_port();
     let layer3 = Layer3Filter {
@@ -743,16 +727,11 @@ fn send_tx_probes(
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
     if_name: &str,
-    send_interval: u64,
     timeout: Duration,
     max_retries: usize,
 ) -> Result<TXRR, PistolError> {
     let mut stream = PistolStream::new();
-    stream.init(
-        Some(format!("host {} and tcp", dst_ipv4)),
-        if_name,
-        send_interval,
-    )?;
+    stream.init(Some(format!("host {} and tcp", dst_ipv4)), if_name)?;
 
     let src_port_start = random_port_range(1000, 6540);
     let mut src_ports = Vec::new();
@@ -954,7 +933,6 @@ fn send_u1_probe(
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
     if_name: &str,
-    send_interval: u64,
     timeout: Duration,
     max_retries: usize,
 ) -> Result<U1RR, PistolError> {
@@ -962,7 +940,6 @@ fn send_u1_probe(
     stream.init(
         Some(format!("host {} and (icmp or udp)", dst_ipv4)),
         if_name,
-        send_interval,
     )?;
 
     let src_port = random_port();
@@ -1028,7 +1005,6 @@ fn send_all_probes(
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
     interface: NetworkInterface,
-    send_interval: u64,
     timeout: Duration,
     max_retries: usize,
 ) -> Result<AllPacketRR, PistolError> {
@@ -1042,7 +1018,6 @@ fn send_all_probes(
         src_mac,
         src_ipv4,
         if_name,
-        send_interval,
         timeout,
         max_retries,
     )?;
@@ -1053,7 +1028,6 @@ fn send_all_probes(
         src_mac,
         src_ipv4,
         if_name,
-        send_interval,
         timeout,
         max_retries,
     )?;
@@ -1065,7 +1039,6 @@ fn send_all_probes(
         src_mac,
         src_ipv4,
         if_name,
-        send_interval,
         timeout,
         max_retries,
     )?;
@@ -1078,7 +1051,6 @@ fn send_all_probes(
         src_mac,
         src_ipv4,
         if_name,
-        send_interval,
         timeout,
         max_retries,
     )?;
@@ -1090,7 +1062,6 @@ fn send_all_probes(
         src_mac,
         src_ipv4,
         if_name,
-        send_interval,
         timeout,
         max_retries,
     )?;
@@ -2004,7 +1975,6 @@ pub(crate) fn os_probe_thread(
     src_mac: MacAddr,
     src_ipv4: Ipv4Addr,
     interface: NetworkInterface,
-    send_interval: u64,
     nmap_os_db: Vec<NmapOsDb>,
     top_k: usize,
     timeout: Duration,
@@ -2055,7 +2025,6 @@ pub(crate) fn os_probe_thread(
         src_mac,
         src_ipv4,
         interface.clone(),
-        send_interval,
         timeout,
         max_retries,
     )?;
@@ -2071,7 +2040,6 @@ pub(crate) fn os_probe_thread(
         dst_closed_udp_port,
         src_mac,
         src_ipv4.into(),
-        send_interval,
         interface.clone(),
         timeout,
         good_results,

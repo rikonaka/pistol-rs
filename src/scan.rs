@@ -6,6 +6,7 @@ use crossnet::neigh::NeighborCache;
 use crossnet::neigh::get_neighbor_cache;
 use crossnet::route::RouteCache;
 use crossnet::route::get_route_cache;
+use netring::BpfFilter;
 use netring::BpfFilterBuilder;
 use pnet::datalink;
 use pnet::datalink::MacAddr;
@@ -37,7 +38,6 @@ use subnetwork::Ipv4AddrExt;
 use subnetwork::Ipv6AddrExt;
 use tracing::debug;
 use tracing::error;
-use tracing::warn;
 
 pub(crate) mod arp;
 pub(crate) mod ndp_ns;
@@ -55,7 +55,6 @@ use crate::PistolStream;
 use crate::PortScanTargetWithNetInfo;
 use crate::SendPacketParam;
 use crate::SendRate;
-use crate::SendWindow;
 
 use crate::error::PistolError;
 use crate::layer::ipv6_all_routers_multicast_mac;
@@ -159,7 +158,6 @@ impl MacScans {
 
 pub(crate) fn arp_scan_raw(
     dst_ipv4: Ipv4Addr,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -167,7 +165,7 @@ pub(crate) fn arp_scan_raw(
     let start = Instant::now();
     let mut stream = PistolStream::new();
     let filter = Some(format!("arp and arp[6:2] = 2 and src host {dst_ipv4}"));
-    stream.init(filter, if_name, send_interval)?;
+    stream.init(filter, if_name)?;
 
     let mut best_lip = 0;
     let mut best_interface = None;
@@ -306,7 +304,6 @@ fn get_arp_scan_buff(
 
 pub(crate) fn ndp_ns_scan_raw(
     dst_ipv6: Ipv6Addr,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -316,7 +313,7 @@ pub(crate) fn ndp_ns_scan_raw(
     let filter = Some(format!(
         "icmp6 and icmp6[icmptype] == icmp6-neighboradvert and src host {dst_ipv6}",
     ));
-    stream.init(filter, if_name, send_interval)?;
+    stream.init(filter, if_name)?;
 
     let mut best_lip = 0;
     let mut best_interface = None;
@@ -450,7 +447,6 @@ pub(crate) fn get_ndp_ns_scan_buff(
 
 pub(crate) fn ndp_ra_scan_raw(
     dst_ipv6: Ipv6Addr,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -461,9 +457,9 @@ pub(crate) fn ndp_ra_scan_raw(
     let filter = Some(String::from(
         "icmp6 and icmp6[icmptype] == icmp6-routeradvert",
     ));
-    stream.init(filter, if_name, send_interval)?;
+    stream.init(filter, if_name)?;
 
-    let net_info = match infer_net_info(dst_ipv6.into(), None, send_interval, timeout)? {
+    let net_info = match infer_net_info(dst_ipv6.into(), None, timeout)? {
         Some(n) => n,
         None => return Err(PistolError::CanNotFoundNetInfo),
     };
@@ -627,7 +623,6 @@ struct MacScanState {
 
 pub(crate) fn mac_scan(
     targets: &[MacScanTarget],
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
@@ -639,7 +634,6 @@ pub(crate) fn mac_scan(
             "(arp and arp[6:2] = 2) or (icmp6 and ip6[40] = 136)",
         )),
         if_name,
-        send_interval,
     )?;
 
     let mut rets = MacScans::new(max_retries);
@@ -661,15 +655,15 @@ pub(crate) fn mac_scan(
         loop_states.insert_ip_port(dst_addr, dst_port, state);
     }
 
-    let mut window = SendWindow::new(send_rate);
     // Sometimes the same target may receive multiple mac responses,
     // so we use a Vec here to store the results of each target.
     let mut mac_scan_rets: HashMap<IpAddr, HashMap<MacAddr, usize>> = HashMap::new();
     let mut all_filters = Vec::new();
     loop {
         let mut all_done = true;
+        let mut send_count = 0;
         for (_key, state) in &mut loop_states {
-            if state.retries < max_retries && !state.data_recved && !window.is_full() {
+            if state.retries < max_retries && !state.data_recved && send_count < send_rate.value() {
                 let dst_addr = state.dst_addr;
                 match dst_addr {
                     IpAddr::V4(dst_ipv4) => {
@@ -692,6 +686,7 @@ pub(crate) fn mac_scan(
                         state.data_recved = false;
                         state.retries += 1;
                         all_done = false;
+                        send_count += 1;
                     }
                     IpAddr::V6(dst_ipv6) => {
                         debug!(
@@ -713,6 +708,7 @@ pub(crate) fn mac_scan(
                         state.data_recved = false;
                         state.retries += 1;
                         all_done = false;
+                        send_count += 1;
                     }
                 }
             }
@@ -723,12 +719,9 @@ pub(crate) fn mac_scan(
         }
 
         let response = stream.recv_packet(timeout)?;
-
-        let mut matched_packets = 0;
         for r in &response {
             for f in &all_filters {
                 if f.check_fast(r) {
-                    matched_packets += 1;
                     match parse_mac_scan_response(r) {
                         Some((addr, mac)) => {
                             for (_key, state) in &mut loop_states {
@@ -759,8 +752,6 @@ pub(crate) fn mac_scan(
                 }
             }
         }
-
-        window.update(matched_packets);
     }
 
     let nmap_mac_prefixes = get_nmap_mac_prefixes()?;
@@ -801,6 +792,7 @@ pub(crate) enum ScanMethod {
     Window,
     Maimon,
     Udp,
+    Test,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -969,6 +961,7 @@ fn build_scan_buff(
         ScanMethod::Window => tcp::build_window_scan_packet(dst_ipv4, dst_port, src_ipv4, src_port),
         ScanMethod::Maimon => tcp::build_maimon_scan_packet(dst_ipv4, dst_port, src_ipv4, src_port),
         ScanMethod::Udp => udp::build_udp_scan_packet(dst_ipv4, dst_port, src_ipv4, src_port),
+        ScanMethod::Test => tcp::build_test_packet(dst_ipv4, dst_port, src_ipv4, src_port),
     };
 
     let (buff, filters) = ret?;
@@ -1005,6 +998,7 @@ fn build_scan_buff6(
             tcp6::build_maimon_scan_packet(dst_ipv6, dst_port, src_ipv6, src_port)
         }
         ScanMethod::Udp => udp6::send_udp_scan_packet(dst_ipv6, dst_port, src_ipv6, src_port),
+        ScanMethod::Test => tcp6::build_syn_scan_packet(dst_ipv6, dst_port, src_ipv6, src_port),
     };
 
     let (buff, filters) = ret?;
@@ -1031,6 +1025,7 @@ fn parse_response(eth_response: &[u8], method: ScanMethod) -> Result<PortStatus,
             ScanMethod::Window => tcp::parse_window_scan_response(eth_response),
             ScanMethod::Maimon => tcp::parse_maimon_scan_response(eth_response),
             ScanMethod::Udp => udp::parse_udp_scan_response(eth_response),
+            ScanMethod::Test => tcp::parse_syn_scan_response(eth_response),
         }
     };
     let parse_ipv6 = || -> Result<PortStatus, PistolError> {
@@ -1043,6 +1038,7 @@ fn parse_response(eth_response: &[u8], method: ScanMethod) -> Result<PortStatus,
             ScanMethod::Window => tcp6::parse_window_scan_response(eth_response),
             ScanMethod::Maimon => tcp6::parse_maimon_scan_response(eth_response),
             ScanMethod::Udp => udp6::parse_udp_scan_response(eth_response),
+            ScanMethod::Test => tcp6::parse_syn_scan_response(eth_response),
         }
     };
     match EthernetPacket::new(eth_response) {
@@ -1073,16 +1069,19 @@ struct PortScanState {
 /// General scan function.
 fn scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     method: ScanMethod,
     timeout: Duration,
     max_retries: usize,
-    filter: Option<String>,
+    #[cfg(target_os = "linux")] filter: Option<BpfFilter>,
+    #[cfg(not(target_os = "linux"))] filter: Option<String>,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
     let mut stream = PistolStream::new();
-    stream.init(filter, if_name, send_interval)?;
+    #[cfg(target_os = "linux")]
+    stream.init_fast(filter, if_name)?;
+    #[cfg(not(target_os = "linux"))]
+    stream.init(filter, if_name)?;
 
     let mut port_scans = PortScans::new(max_retries);
     let mut reports = Vec::new();
@@ -1109,10 +1108,10 @@ fn scan(
 
     debug!("start scan loop with {} targets", loop_states.len());
 
-    let mut window = SendWindow::new(send_rate);
     let mut all_filters = Vec::new();
     loop {
         let mut all_done = true;
+        let mut send_count = 0;
         for (_key, state) in &mut loop_states {
             let net_info = &state.net_info;
             let dst_mac = net_info.inferred_dst_mac;
@@ -1136,17 +1135,24 @@ fn scan(
                         }
                     };
 
-                    if state.retries < max_retries && !state.recved && !window.is_full() {
+                    if state.retries < max_retries
+                        && !state.recved
+                        && send_count < send_rate.value()
+                    {
                         let if_name = net_info.inferred_interface.name.clone();
                         let (spp, filters) = build_scan_buff(
                             dst_mac, dst_ipv4, dst_port, src_mac, src_ipv4, src_port, if_name,
                             method,
                         )?;
                         all_filters.extend(filters);
+                        #[cfg(target_os = "linux")]
+                        stream.send_packet_fast(spp)?;
+                        #[cfg(not(target_os = "linux"))]
                         stream.send_packet(spp)?;
 
                         state.retries += 1;
                         all_done = false;
+                        send_count += 1;
                     }
                 }
                 IpAddr::V6(dst_ipv6) => {
@@ -1156,17 +1162,24 @@ fn scan(
                             return Err(PistolError::AttackAddressNotMatch { addr: src_addr });
                         }
                     };
-                    if state.retries < max_retries && !state.recved && !window.is_full() {
+                    if state.retries < max_retries
+                        && !state.recved
+                        && send_count < send_rate.value()
+                    {
                         let if_name = net_info.inferred_interface.name.clone();
                         let (spp, filters) = build_scan_buff6(
                             dst_mac, dst_ipv6, dst_port, src_mac, src_ipv6, src_port, if_name,
                             method,
                         )?;
                         all_filters.extend(filters);
+                        #[cfg(target_os = "linux")]
+                        stream.send_packet_fast(spp)?;
+                        #[cfg(not(target_os = "linux"))]
                         stream.send_packet(spp)?;
 
                         state.retries += 1;
                         all_done = false;
+                        send_count += 1;
                     }
                 }
             }
@@ -1176,17 +1189,24 @@ fn scan(
             break;
         }
 
+        let recv_start_time = Instant::now();
         let response = stream.recv_packet(timeout)?;
-        let mut matched_packet_count = 0;
+        debug!(
+            "recv {} packet cost: {:.3}s",
+            response.len(),
+            recv_start_time.elapsed().as_secs_f32()
+        );
+
+        let match_start_time = Instant::now();
+        let mut match_count = 0;
         for r in &response {
             for f in &all_filters {
                 if f.check_fast(r) {
-                    matched_packet_count += 1;
-                    debug!("filter {} matched", f.name());
                     if let Some((addr, port)) = f.tcp_udp_ip_port() {
                         if let Some(state) = loop_states.get_ip_port_mut(addr, port) {
-                            state.recved = true;
+                            match_count += 1;
 
+                            state.recved = true;
                             let net_info = &state.net_info;
                             let retries = state.retries;
                             let addr = net_info.inferred_dst_addr;
@@ -1234,62 +1254,56 @@ fn scan(
             }
         }
 
-        window.update(matched_packet_count);
+        debug!(
+            "send {}, matched {}, cost: {:.3}s",
+            send_count,
+            match_count,
+            match_start_time.elapsed().as_secs_f32()
+        );
     }
     port_scans.finish(reports);
     Ok(port_scans)
 }
 
-// const DEFAULT_TEST_WINDOW_SIZE: usize = 1_000;
-const DEFAULT_TEST_WINDOW_SIZE: usize = 100;
-
+#[cfg(not(target_os = "linux"))]
 const TCP_SYN_ACK_BOTH_FILTER: &str =
     "(tcp and ((tcp[tcpflags] & (tcp-syn|tcp-ack)) == (tcp-syn|tcp-ack)))";
+#[cfg(not(target_os = "linux"))]
 const TCP_RST_FILTER: &str = "(tcp and ((tcp[tcpflags] & tcp-rst) != 0))";
+#[cfg(not(target_os = "linux"))]
 const ICMP_UNREACH_FILTER: &str = "(icmp and icmp[icmptype] == 3)";
+#[cfg(not(target_os = "linux"))]
 const ICMP6_UNREACH_FILTER: &str = "(icmp6 and icmp6[icmp6type] == 1)";
+#[cfg(not(target_os = "linux"))]
 const UDP_FILTER: &str = "udp";
 
 pub(crate) fn tcp_send_test(
     scan_target: PortScanTargetWithNetInfo,
     if_name: &str,
     timeout: Duration,
-    max_retries: usize,
+    send_count: usize,
+    use_netring: bool,
 ) -> Result<(), PistolError> {
     let dst_addr = scan_target.net_info.inferred_dst_addr;
-    let filter = Some(format!(
-        "src host {dst_addr} and ({TCP_SYN_ACK_BOTH_FILTER} or {TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER})"
-    ));
-    // let filter = BpfFilterBuilder::new().src_host(dst_addr).build()?;
 
     let mut stream = PistolStream::new();
-    // stream.init_fast(Some(filter), if_name)?;
-    // stream.init(filter, if_name, 800_000)?;
-    stream.init_half(filter, if_name)?;
+    if use_netring {
+        // send with netring, recv with pcapture
+        let filter = Some(BpfFilterBuilder::new().src_host(dst_addr).build()?);
+        stream.init_fast(filter, if_name)?;
+    } else {
+        // libpnet version
+        // let filter = Some(format!(
+        //     "src host {dst_addr} and ({TCP_SYN_ACK_BOTH_FILTER} or {TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER})"
+        // ));
+        let filter = Some(format!("src host {dst_addr}"));
+        stream.init(filter, if_name)?;
+    }
 
     let scan_target = scan_target.clone();
 
     let nt = scan_target.net_info;
     // There should be only one target port when run send rate test.
-    let dst_port = if nt.is_valid {
-        match scan_target.dst_ports.len() {
-            0 => {
-                warn!(
-                    "at least one target port should be provided for network send rate detection"
-                );
-                80
-            }
-            1 => scan_target.dst_ports[0],
-            _ => {
-                warn!(
-                    "network send rate detection only requires one target port, and the program will only use the first port"
-                );
-                scan_target.dst_ports[0]
-            }
-        }
-    } else {
-        return Err(PistolError::CanNotFoundNetInfo);
-    };
 
     let dst_mac = nt.inferred_dst_mac;
     let src_mac = nt.inferred_src_mac;
@@ -1297,10 +1311,10 @@ pub(crate) fn tcp_send_test(
     let src_addr = nt.inferred_src_addr;
     let if_name = nt.inferred_interface.name;
 
-    for _ in 0..max_retries {
-        let mut all_filters = Vec::new();
-
-        let method = ScanMethod::Syn;
+    let start_time = Instant::now();
+    let mut all_filters = Vec::new();
+    let method = ScanMethod::Test;
+    for i in 0..send_count {
         match dst_addr {
             IpAddr::V4(dst_ipv4) => {
                 let src_ipv4 = match src_addr {
@@ -1316,22 +1330,29 @@ pub(crate) fn tcp_send_test(
                     Some(s) => s,
                     None => random_port(),
                 };
+
+                // avoid u16 overflow
+                let i = if i > 65513 {
+                    (i % 65535) as u16
+                } else {
+                    i as u16
+                };
+                let dst_port = 22 + i;
+
                 let (spp, filters) = build_scan_buff(
                     dst_mac, dst_ipv4, dst_port, src_mac, src_ipv4, src_port, if_name, method,
                 )?;
                 all_filters.extend(filters);
 
-                let s = Instant::now();
-                for _ in 0..DEFAULT_TEST_WINDOW_SIZE {
-                    let spp = spp.clone();
+                let spp = spp.clone();
+                if use_netring {
                     stream.send_packet_fast(spp)?;
-                    // Manual sleep time, the data is sent too fast.
-                    // We let this program send it all out.
-                    thread::sleep(Duration::from_nanos(200_000));
+                } else {
+                    stream.send_packet(spp)?;
                 }
-
-                let cost_f64 = s.elapsed().as_secs_f64();
-                debug!("total cost: {:.3}s", cost_f64,);
+                // Manual sleep time, the data is sent too fast.
+                // We let this program send it all out.
+                // thread::sleep(Duration::from_nanos(800_000));
             }
             IpAddr::V6(dst_ipv6) => {
                 let src_ipv6 = match src_addr {
@@ -1346,57 +1367,66 @@ pub(crate) fn tcp_send_test(
                     Some(s) => s,
                     None => random_port(),
                 };
+
+                // avoid u16 overflow
+                let i = if i > 65513 {
+                    (i % 65535) as u16
+                } else {
+                    i as u16
+                };
+                let dst_port = 22 + i;
+
                 let (spp, filters) = build_scan_buff6(
                     dst_mac, dst_ipv6, dst_port, src_mac, src_ipv6, src_port, if_name, method,
                 )?;
                 all_filters.extend(filters);
 
-                let s = Instant::now();
-                for _ in 0..DEFAULT_TEST_WINDOW_SIZE {
-                    let spp = spp.clone();
+                let spp = spp.clone();
+                if use_netring {
                     stream.send_packet_fast(spp)?;
-                    // thread::sleep(Duration::from_nanos(send_interval_nanos));
+                } else {
+                    stream.send_packet(spp)?;
                 }
-                let cost_f64 = s.elapsed().as_secs_f64();
-                debug!("total cost: {:.3}s", cost_f64,);
+                // thread::sleep(Duration::from_nanos(send_interval_nanos));
             }
         }
-
-        let response = stream.recv_packet(timeout)?;
-
-        let mut matched_packet_num = 0;
-        for r in &response {
-            for f in &all_filters {
-                if f.check_fast(r) {
-                    matched_packet_num += 1;
-                    break;
-                }
-            }
-        }
-
-        debug!(
-            "window: {}, recved: {}",
-            DEFAULT_TEST_WINDOW_SIZE, matched_packet_num
-        );
     }
+
+    let cost_f64 = start_time.elapsed().as_secs_f64();
+    debug!("send test packets total cost: {:.3}s", cost_f64,);
+
+    let response = stream.recv_packet(timeout)?;
+
+    let mut matched_packet_num = 0;
+    for r in &response {
+        for f in &all_filters {
+            if f.check_fast(r) {
+                matched_packet_num += 1;
+                break;
+            }
+        }
+    }
+
+    debug!("window: {}, recved: {}", send_count, matched_packet_num);
 
     Ok(())
 }
 
 pub(crate) fn tcp_syn_scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
+    #[cfg(target_os = "linux")]
+    let filter = None;
+    #[cfg(not(target_os = "linux"))]
     let filter = Some(format!(
         "{TCP_SYN_ACK_BOTH_FILTER} or {TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER}"
     ));
     scan(
         scan_targets,
-        send_interval,
         if_name,
         ScanMethod::Syn,
         timeout,
@@ -1408,18 +1438,19 @@ pub(crate) fn tcp_syn_scan(
 
 pub(crate) fn tcp_fin_scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
+    #[cfg(target_os = "linux")]
+    let filter = None;
+    #[cfg(not(target_os = "linux"))]
     let filter = Some(format!(
         "{TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER}"
     ));
     scan(
         scan_targets,
-        send_interval,
         if_name,
         ScanMethod::Fin,
         timeout,
@@ -1431,18 +1462,19 @@ pub(crate) fn tcp_fin_scan(
 
 pub(crate) fn tcp_ack_scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
+    #[cfg(target_os = "linux")]
+    let filter = None;
+    #[cfg(not(target_os = "linux"))]
     let filter = Some(format!(
         "{TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER}"
     ));
     scan(
         scan_targets,
-        send_interval,
         if_name,
         ScanMethod::Ack,
         timeout,
@@ -1454,18 +1486,19 @@ pub(crate) fn tcp_ack_scan(
 
 pub(crate) fn tcp_null_scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
+    #[cfg(target_os = "linux")]
+    let filter = None;
+    #[cfg(not(target_os = "linux"))]
     let filter = Some(format!(
         "{TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER}"
     ));
     scan(
         scan_targets,
-        send_interval,
         if_name,
         ScanMethod::Null,
         timeout,
@@ -1477,18 +1510,19 @@ pub(crate) fn tcp_null_scan(
 
 pub(crate) fn tcp_xmas_scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
+    #[cfg(target_os = "linux")]
+    let filter = None;
+    #[cfg(not(target_os = "linux"))]
     let filter = Some(format!(
         "{TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER}"
     ));
     scan(
         scan_targets,
-        send_interval,
         if_name,
         ScanMethod::Xmas,
         timeout,
@@ -1500,18 +1534,19 @@ pub(crate) fn tcp_xmas_scan(
 
 pub(crate) fn tcp_window_scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
+    #[cfg(target_os = "linux")]
+    let filter = None;
+    #[cfg(not(target_os = "linux"))]
     let filter = Some(format!(
         "{TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER}"
     ));
     scan(
         scan_targets,
-        send_interval,
         if_name,
         ScanMethod::Window,
         timeout,
@@ -1523,18 +1558,19 @@ pub(crate) fn tcp_window_scan(
 
 pub(crate) fn tcp_maimon_scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
+    #[cfg(target_os = "linux")]
+    let filter = None;
+    #[cfg(not(target_os = "linux"))]
     let filter = Some(format!(
         "{TCP_RST_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER}"
     ));
     scan(
         scan_targets,
-        send_interval,
         if_name,
         ScanMethod::Maimon,
         timeout,
@@ -1621,18 +1657,19 @@ pub(crate) fn tcp_connect_scan(
 
 pub(crate) fn udp_scan(
     scan_targets: Vec<PortScanTargetWithNetInfo>,
-    send_interval: u64,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
+    #[cfg(target_os = "linux")]
+    let filter = None;
+    #[cfg(not(target_os = "linux"))]
     let filter = Some(format!(
         "{UDP_FILTER} or {ICMP_UNREACH_FILTER} or {ICMP6_UNREACH_FILTER}"
     ));
     scan(
         scan_targets,
-        send_interval,
         if_name,
         ScanMethod::Udp,
         timeout,
