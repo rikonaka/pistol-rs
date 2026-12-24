@@ -581,10 +581,10 @@ fn ping(
         for r in &response {
             for f in &all_filters {
                 if f.check(&r) {
-                    let addr = if let Some(addr) = f.icmp_ip() {
+                    let addr = if let Some(addr) = f.get_icmp_ip() {
                         // icmp ping or icmpv6 ping
                         Some(addr)
-                    } else if let Some((addr, _port)) = f.tcp_udp_ip_port() {
+                    } else if let Some((addr, _port)) = f.get_xxp_ip_port() {
                         // tcp ping or udp ping
                         Some(addr)
                     } else {

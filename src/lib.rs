@@ -20,6 +20,8 @@ use pnet::packet::ipv6::MutableIpv6Packet;
 use pnet::transport::TransportChannelType::Layer3;
 use pnet::transport::TransportSender;
 use pnet::transport::transport_channel;
+use rapidhash::v3::RapidSecrets;
+use rapidhash::v3::rapidhash_v3_seeded;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -301,6 +303,8 @@ pub const TOP_1000_UDP_PORTS: [u16; 1000] = [
     55600, 56737, 56738, 57294, 57797, 58080, 60020, 60443, 61532, 61900, 62078, 63331, 64623,
     64680, 65000, 65129, 65389,
 ];
+
+const SECRETS: RapidSecrets = RapidSecrets::seed(0x20261224);
 
 /// Used to set the rate of sending packets.
 /// When sending data, it will pass through the
@@ -4265,10 +4269,9 @@ mod tests {
         let src_ipv4 = None;
         let src_port = None;
         let dst_ports: Vec<u16> = (1..10240).collect();
-        // let dst_ports: Vec<u16> = (22..1024).collect();
+        // let dst_ports: Vec<u16> = vec![22];
         let targets = vec![PortScanTarget::new(
             IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131)),
-            // vec![22, 80, 443],
             dst_ports,
             src_ipv4,
             src_port,

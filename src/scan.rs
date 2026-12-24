@@ -59,6 +59,10 @@ use crate::SendRate;
 use crate::error::PistolError;
 use crate::layer::ipv6_all_routers_multicast_mac;
 use crate::layer::ipv6_solicited_node_multicast_mac;
+use crate::layer::l2_hash;
+use crate::layer::l3_hash;
+use crate::layer::l4_icmp_hash;
+use crate::layer::l4_tcp_udp_hash;
 use crate::route::infer_interface;
 use crate::route::infer_net_info;
 use crate::scan::arp::build_arp_scan_buff;
@@ -1197,12 +1201,155 @@ fn scan(
             recv_start_time.elapsed().as_secs_f32()
         );
 
+        let filter_start_time = Instant::now();
+        let mut filter_l3_hm: HashMap<u64, Vec<Arc<PacketFilter>>> = HashMap::new();
+        for f in &all_filters {
+            let l3_key = f.gen_l3_hash();
+            match filter_l3_hm.get_mut(&l3_key) {
+                Some(value) => {
+                    value.push(f.clone());
+                }
+                None => {
+                    let value = vec![f.clone()];
+                    filter_l3_hm.insert(l3_key, value);
+                }
+            }
+        }
+        let mut filter_l4_hm: HashMap<u64, Vec<Arc<PacketFilter>>> = HashMap::new();
+        for f in &all_filters {
+            let l4_key = f.gen_l4_hash();
+            match filter_l4_hm.get_mut(&l4_key) {
+                Some(value) => {
+                    value.push(f.clone());
+                }
+                None => {
+                    let value = vec![f.clone()];
+                    filter_l4_hm.insert(l4_key, value);
+                }
+            }
+        }
+
+        debug!(
+            "filter hm cost: {:.3}s",
+            filter_start_time.elapsed().as_secs_f32()
+        );
+
+        let mut missed_packets = Vec::new();
+        let mut match_count = 0;
         let match_start_time = Instant::now();
+        for r in &response {
+            // TCP and UDP scans will only return TCP and UDP response, or ICMP response.
+            // So here we quickly check the source address and destination address.
+            // let l3_hash = l3_hash(r);
+            let l4_tcp_udp_hash = l4_tcp_udp_hash(r, true);
+            // let l4_icmp_hash = l4_icmp_hash(r);
+            match filter_l4_hm.get(&l4_tcp_udp_hash) {
+                Some(fs) => {
+                    for f in fs {
+                        if f.check_fast(r) {
+                            match &(**f) {
+                                PacketFilter::Layer4FilterTcpUdp(ft) => {
+                                    if let Some((addr, port)) = ft.get_ip_and_port() {
+                                        if let Some(state) = loop_states.get_ip_port_mut(addr, port)
+                                        {
+                                            match_count += 1;
+
+                                            state.recved = true;
+                                            let net_info = &state.net_info;
+                                            let retries = state.retries;
+                                            let addr = net_info.inferred_dst_addr;
+                                            let origin_addr = net_info.origin_dst_addr;
+                                            let port = state.dst_port;
+                                            let cached = state.cached;
+
+                                            let port_status = parse_response(r, method)?;
+                                            let report = PortReport {
+                                                addr,
+                                                origin_addr,
+                                                port,
+                                                status: port_status,
+                                                cached,
+                                                retries,
+                                            };
+                                            reports.push(report);
+                                            break;
+                                        }
+                                    }
+                                }
+                                PacketFilter::Layer4FilterIcmp(fi) => {
+                                    if let Some(addr) = fi.get_ip() {
+                                        if let Some(state) = loop_states.get_ip_mut(addr) {
+                                            state.recved = true;
+
+                                            let net_info = &state.net_info;
+                                            let retries = state.retries;
+                                            let addr = net_info.inferred_dst_addr;
+                                            let origin_addr = net_info.origin_dst_addr;
+                                            let port = state.dst_port;
+                                            let cached = state.cached;
+
+                                            let port_status = PortStatus::Unreachable;
+                                            let report = PortReport {
+                                                addr,
+                                                origin_addr,
+                                                port,
+                                                status: port_status,
+                                                cached,
+                                                retries,
+                                            };
+                                            reports.push(report);
+                                        }
+                                    }
+                                }
+                                PacketFilter::Layer4FilterIcmpv6(fi6) => {
+                                    if let Some(addr) = fi6.get_ip() {
+                                        if let Some(state) = loop_states.get_ip_mut(addr) {
+                                            state.recved = true;
+
+                                            let net_info = &state.net_info;
+                                            let retries = state.retries;
+                                            let addr = net_info.inferred_dst_addr;
+                                            let origin_addr = net_info.origin_dst_addr;
+                                            let port = state.dst_port;
+                                            let cached = state.cached;
+
+                                            let port_status = PortStatus::Unreachable;
+                                            let report = PortReport {
+                                                addr,
+                                                origin_addr,
+                                                port,
+                                                status: port_status,
+                                                cached,
+                                                retries,
+                                            };
+                                            reports.push(report);
+                                        }
+                                    }
+                                }
+                                _ => (),
+                            }
+                            break;
+                        }
+                    }
+                }
+                None => missed_packets.push(r.clone()),
+            }
+        }
+
+        debug!(
+            "send {}, matched {}, missed: {}, cost: {:.3}s",
+            send_count,
+            match_count,
+            missed_packets.len(),
+            match_start_time.elapsed().as_secs_f32()
+        );
+
+        /*
         let mut match_count = 0;
         for r in &response {
             for f in &all_filters {
                 if f.check_fast(r) {
-                    if let Some((addr, port)) = f.tcp_udp_ip_port() {
+                    if let Some((addr, port)) = f.get_xxp_ip_port() {
                         if let Some(state) = loop_states.get_ip_port_mut(addr, port) {
                             match_count += 1;
 
@@ -1226,7 +1373,7 @@ fn scan(
                             reports.push(report);
                             break;
                         }
-                    } else if let Some(addr) = f.icmp_ip() {
+                    } else if let Some(addr) = f.get_icmp_ip() {
                         if let Some(state) = loop_states.get_ip_mut(addr) {
                             state.recved = true;
 
@@ -1260,6 +1407,7 @@ fn scan(
             match_count,
             match_start_time.elapsed().as_secs_f32()
         );
+        */
     }
     port_scans.finish(reports);
     Ok(port_scans)

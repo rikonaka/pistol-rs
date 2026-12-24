@@ -16,10 +16,13 @@ use pnet::packet::ipv4::Ipv4Packet;
 use pnet::packet::ipv6::Ipv6Packet;
 use pnet::packet::tcp::TcpPacket;
 use pnet::packet::udp::UdpPacket;
+use rapidhash::v3::rapidhash_v3_seeded;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
+
+use crate::SECRETS;
 
 pub(crate) const ETHERNET_HEADER_SIZE: usize = 14;
 pub(crate) const ARP_HEADER_SIZE: usize = 28;
@@ -119,7 +122,32 @@ pub(crate) struct Layer2Filter {
     pub(crate) ether_type: Option<EtherType>, // reponse packet ethernet type
 }
 
+pub(crate) fn l2_hash(ethernet_packet: &[u8]) -> u64 {
+    let slice = &ethernet_packet[0..14];
+    rapidhash_v3_seeded(slice, &SECRETS)
+}
+
 impl Layer2Filter {
+    pub(crate) fn gen_hash(&self) -> u64 {
+        let mut out = [0u8; 14];
+        match self.dst_mac {
+            Some(d) => out[0..6].copy_from_slice(&d.octets()),
+            None => (),
+        }
+        match self.src_mac {
+            Some(s) => out[6..12].copy_from_slice(&s.octets()),
+            None => (),
+        }
+        // let val: u16 = 0x1234;
+        // let be = val.to_be_bytes();  // [0x12, 0x34]
+        // let le = val.to_le_bytes();  // [0x34, 0x12]
+        match self.ether_type {
+            Some(t) => out[12..14].copy_from_slice(&t.0.to_be_bytes()),
+            None => (),
+        }
+
+        rapidhash_v3_seeded(&out, &SECRETS)
+    }
     pub(crate) fn check_fast(&self, ethernet_packet: &[u8]) -> bool {
         if let Some(src_mac) = self.src_mac {
             if &ethernet_packet[6..12] != src_mac.octets() {
@@ -185,7 +213,66 @@ pub(crate) struct Layer3Filter {
     pub(crate) dst_addr: Option<IpAddr>, // response packet
 }
 
+pub(crate) fn l3_hash(ethernet_packet: &[u8]) -> u64 {
+    let ethertype = EtherType::new(u16::from_be_bytes([
+        ethernet_packet[12],
+        ethernet_packet[13],
+    ]));
+    let ip_packet = &ethernet_packet[ETHERNET_HEADER_SIZE..];
+
+    match ethertype {
+        EtherTypes::Ipv4 => rapidhash_v3_seeded(&ip_packet[12..20], &SECRETS),
+        EtherTypes::Ipv6 => rapidhash_v3_seeded(&ip_packet[8..40], &SECRETS),
+        EtherTypes::Arp => {
+            // ARP is on layer 2.5, but here we consider it as layer 3.
+            let mut out = [0u8; 8];
+            // src addr
+            out[0..4].copy_from_slice(&ip_packet[14..18]);
+            // dst addr
+            out[4..8].copy_from_slice(&ip_packet[24..28]);
+            rapidhash_v3_seeded(&out, &SECRETS)
+        }
+        _ => 0,
+    }
+}
+
 impl Layer3Filter {
+    pub(crate) fn gen_l2_hash(&self) -> u64 {
+        match &self.layer2 {
+            Some(l2) => l2.gen_hash(),
+            None => 0,
+        }
+    }
+    pub(crate) fn gen_l3_hash(&self) -> u64 {
+        let mut out = [0u8; 32];
+        let mut is_ipv4 = true;
+        match self.src_addr {
+            Some(s) => match s {
+                IpAddr::V4(a) => out[0..4].copy_from_slice(&a.octets()),
+                IpAddr::V6(a) => {
+                    out[0..16].copy_from_slice(&a.octets());
+                    is_ipv4 = false;
+                }
+            },
+            None => (),
+        }
+        match self.dst_addr {
+            Some(d) => match d {
+                IpAddr::V4(a) => out[4..8].copy_from_slice(&a.octets()),
+                IpAddr::V6(a) => {
+                    out[16..32].copy_from_slice(&a.octets());
+                    is_ipv4 = false;
+                }
+            },
+            None => (),
+        }
+
+        if is_ipv4 {
+            rapidhash_v3_seeded(&out[0..8], &SECRETS)
+        } else {
+            rapidhash_v3_seeded(&out, &SECRETS)
+        }
+    }
     pub(crate) fn check_fast(&self, ethernet_packet: &[u8]) -> bool {
         let m1 = match &self.layer2 {
             Some(layers) => layers.check_fast(ethernet_packet),
@@ -411,7 +498,97 @@ pub(crate) struct Layer4FilterTcpUdp {
     pub(crate) flag: Option<u8>,      // response tcp packet flag, only for tcp packet
 }
 
+pub(crate) fn l4_tcp_udp_hash(ethernet_packet: &[u8], ignore_flag: bool) -> u64 {
+    let mut out = [0u8; 5];
+    let ethertype = EtherType::new(u16::from_be_bytes([
+        ethernet_packet[12],
+        ethernet_packet[13],
+    ]));
+    let ip_packet = &ethernet_packet[ETHERNET_HEADER_SIZE..];
+    match ethertype {
+        EtherTypes::Ipv4 => {
+            let protocol = IpNextHeaderProtocol::new(ip_packet[9]);
+            match protocol {
+                IpNextHeaderProtocols::Tcp => {
+                    let tcp_packet = &ip_packet[IPV4_HEADER_SIZE..];
+                    // 0, 1 -> src port
+                    // 2, 3 -> dst port
+                    out[0..4].copy_from_slice(&tcp_packet[0..4]);
+                    if !ignore_flag {
+                        // flag
+                        out[4] = tcp_packet[13];
+                    }
+                }
+                IpNextHeaderProtocols::Udp => {
+                    let udp_packet = &ip_packet[IPV4_HEADER_SIZE..];
+                    out[0..4].copy_from_slice(&udp_packet[0..4]);
+                }
+                _ => (),
+            }
+        }
+        EtherTypes::Ipv6 => {
+            let next_header = ip_packet[6];
+            if next_header == IpNextHeaderProtocols::Tcp.0 {
+                let tcp_packet = &ip_packet[IPV4_HEADER_SIZE..];
+                // 0, 1 -> src port
+                // 2, 3 -> dst port
+                out[0..4].copy_from_slice(&tcp_packet[0..4]);
+                // flag
+                out[4] = tcp_packet[13];
+            } else if next_header == IpNextHeaderProtocols::Udp.0 {
+                let udp_packet = &ip_packet[IPV4_HEADER_SIZE..];
+                out[0..4].copy_from_slice(&udp_packet[0..4]);
+            } else {
+                // not tcp or udp
+            }
+        }
+        _ => (),
+    }
+    rapidhash_v3_seeded(&out, &SECRETS)
+}
+
 impl Layer4FilterTcpUdp {
+    pub(crate) fn gen_l2_hash(&self) -> u64 {
+        match &self.layer3 {
+            Some(l3) => match &l3.layer2 {
+                Some(l2) => l2.gen_hash(),
+                None => 0,
+            },
+            None => 0,
+        }
+    }
+    pub(crate) fn gen_l3_hash(&self) -> u64 {
+        match &self.layer3 {
+            Some(l3) => l3.gen_l3_hash(),
+            None => 0,
+        }
+    }
+    pub(crate) fn gen_l4_hash(&self) -> u64 {
+        let mut out = [0u8; 5];
+        match self.src_port {
+            Some(s) => out[0..2].copy_from_slice(&s.to_be_bytes()),
+            None => (),
+        }
+        match self.dst_port {
+            Some(d) => out[2..4].copy_from_slice(&d.to_be_bytes()),
+            None => (),
+        }
+        match self.flag {
+            Some(f) => out[4] = f,
+            None => (),
+        }
+        rapidhash_v3_seeded(&out, &SECRETS)
+    }
+    pub(crate) fn get_ip_and_port(&self) -> Option<(IpAddr, u16)> {
+        if let Some(layer3) = &self.layer3 {
+            if let Some(src_port) = self.src_port {
+                if let Some(src_addr) = layer3.src_addr {
+                    return Some((src_addr, src_port));
+                }
+            }
+        }
+        None
+    }
     pub(crate) fn check_fast(&self, ethernet_packet: &[u8]) -> bool {
         let m1 = match &self.layer3 {
             Some(layer3) => layer3.check(ethernet_packet),
@@ -426,13 +603,13 @@ impl Layer4FilterTcpUdp {
             ethernet_packet[12],
             ethernet_packet[13],
         ]));
-        let ip_packet = &ethernet_packet[ETHERNET_HEADER_SIZE..];
+        let ethernet_payload = &ethernet_packet[ETHERNET_HEADER_SIZE..];
         match ethertype {
             EtherTypes::Ipv4 => {
-                let protocol = IpNextHeaderProtocol::new(ip_packet[9]);
+                let protocol = IpNextHeaderProtocol::new(ethernet_payload[9]);
                 match protocol {
                     IpNextHeaderProtocols::Tcp => {
-                        let tcp_packet = &ip_packet[IPV4_HEADER_SIZE..];
+                        let tcp_packet = &ethernet_payload[IPV4_HEADER_SIZE..];
                         let src_port = u16::from_be_bytes([tcp_packet[0], tcp_packet[1]]);
                         let dst_port = u16::from_be_bytes([tcp_packet[2], tcp_packet[3]]);
                         if let Some(flag) = self.flag {
@@ -459,7 +636,7 @@ impl Layer4FilterTcpUdp {
                         true
                     }
                     IpNextHeaderProtocols::Udp => {
-                        let udp_packet = &ip_packet[IPV4_HEADER_SIZE..];
+                        let udp_packet = &ethernet_payload[IPV4_HEADER_SIZE..];
                         let src_port = u16::from_be_bytes([udp_packet[0], udp_packet[1]]);
                         let dst_port = u16::from_be_bytes([udp_packet[2], udp_packet[3]]);
                         match self.src_port {
@@ -484,9 +661,9 @@ impl Layer4FilterTcpUdp {
                 }
             }
             EtherTypes::Ipv6 => {
-                let next_header = ip_packet[6];
+                let next_header = ethernet_payload[6];
                 if next_header == IpNextHeaderProtocols::Tcp.0 {
-                    let tcp_packet = &ip_packet[IPV6_HEADER_SIZE..];
+                    let tcp_packet = &ethernet_payload[IPV6_HEADER_SIZE..];
                     let src_port = u16::from_be_bytes([tcp_packet[0], tcp_packet[1]]);
                     let dst_port = u16::from_be_bytes([tcp_packet[2], tcp_packet[3]]);
                     if let Some(flag) = self.flag {
@@ -511,7 +688,7 @@ impl Layer4FilterTcpUdp {
                         None => (),
                     }
                 } else if next_header == IpNextHeaderProtocols::Udp.0 {
-                    let udp_packet = &ip_packet[IPV6_HEADER_SIZE..];
+                    let udp_packet = &ethernet_payload[IPV6_HEADER_SIZE..];
                     let src_port = u16::from_be_bytes([udp_packet[0], udp_packet[1]]);
                     let dst_port = u16::from_be_bytes([udp_packet[2], udp_packet[3]]);
                     match self.src_port {
@@ -640,7 +817,7 @@ pub(crate) struct PayloadMatchIp {
 
 impl PayloadMatchIp {
     /// When the icmp payload contains ipv4 data
-    pub(crate) fn do_match_ipv4(&self, icmp_payload: &[u8]) -> bool {
+    pub(crate) fn check(&self, icmp_payload: &[u8]) -> bool {
         let ipv4_packet = match Ipv4Packet::new(icmp_payload) {
             Some(i) => i,
             None => return false,
@@ -670,7 +847,7 @@ impl PayloadMatchIp {
         true
     }
     /// When the icmp payload contains ipv6 data, and generally, icmpv6 is used at this time
-    pub(crate) fn do_match_ipv6(&self, icmpv6_payload: &[u8]) -> bool {
+    pub(crate) fn check6(&self, icmpv6_payload: &[u8]) -> bool {
         let ipv6_packet = match Ipv6Packet::new(icmpv6_payload) {
             Some(i) => i,
             None => return false,
@@ -712,7 +889,7 @@ pub(crate) struct PayloadMatchTcpUdp {
 impl PayloadMatchTcpUdp {
     pub(crate) fn check(&self, icmp_payload: &[u8]) -> bool {
         let m1 = match self.layer3 {
-            Some(layer3) => layer3.do_match_ipv4(icmp_payload),
+            Some(layer3) => layer3.check(icmp_payload),
             None => true,
         };
         if !m1 {
@@ -760,7 +937,7 @@ impl PayloadMatchTcpUdp {
     }
     pub(crate) fn check6(&self, icmpv6_payload: &[u8]) -> bool {
         let m1 = match self.layer3 {
-            Some(layer3) => layer3.do_match_ipv6(icmpv6_payload),
+            Some(layer3) => layer3.check6(icmpv6_payload),
             None => true,
         };
         if !m1 {
@@ -818,7 +995,7 @@ pub(crate) struct PayloadMatchIcmp {
 impl PayloadMatchIcmp {
     pub(crate) fn check(&self, icmp_payload: &[u8]) -> bool {
         let m1 = match self.layer3 {
-            Some(layer3) => layer3.do_match_ipv4(icmp_payload),
+            Some(layer3) => layer3.check(icmp_payload),
             None => true,
         };
         if !m1 {
@@ -866,7 +1043,7 @@ pub(crate) struct PayloadMatchIcmpv6 {
 impl PayloadMatchIcmpv6 {
     pub(crate) fn check6(&self, icmpv6_payload: &[u8]) -> bool {
         let m1 = match self.layer3 {
-            Some(layer3) => layer3.do_match_ipv6(icmpv6_payload),
+            Some(layer3) => layer3.check6(icmpv6_payload),
             None => true,
         };
         if !m1 {
@@ -942,7 +1119,66 @@ pub(crate) struct Layer4FilterIcmp {
     pub(crate) payload: Option<PayloadMatch>, // used to confirm which port the data packet is from
 }
 
+pub(crate) fn l4_icmp_hash(ethernet_packet: &[u8]) -> u64 {
+    let mut out = [0u8; 2];
+    let ethertype = EtherType::new(u16::from_be_bytes([
+        ethernet_packet[12],
+        ethernet_packet[13],
+    ]));
+    let ip_packet = &ethernet_packet[ETHERNET_HEADER_SIZE..];
+    match ethertype {
+        EtherTypes::Ipv4 => {
+            let protocol = IpNextHeaderProtocol::new(ip_packet[9]);
+            if protocol == IpNextHeaderProtocols::Icmp {
+                let ihl = ip_packet[0] & 0x0f;
+                let header_len = (ihl as usize) * 4;
+                let icmp_packet = &ip_packet[header_len..];
+                // type and code
+                out[0..2].copy_from_slice(&icmp_packet[0..2]);
+            }
+        }
+        _ => (),
+    }
+    rapidhash_v3_seeded(&out, &SECRETS)
+}
+
 impl Layer4FilterIcmp {
+    pub(crate) fn gen_l2_hash(&self) -> u64 {
+        match &self.layer3 {
+            Some(l3) => match &l3.layer2 {
+                Some(l2) => l2.gen_hash(),
+                None => 0,
+            },
+            None => 0,
+        }
+    }
+    pub(crate) fn gen_l3_hash(&self) -> u64 {
+        match &self.layer3 {
+            Some(l3) => l3.gen_l3_hash(),
+            None => 0,
+        }
+    }
+    pub(crate) fn gen_l4_hash(&self) -> u64 {
+        let mut out = [0u8; 2];
+        match self.icmp_type {
+            Some(t) => out[0] = t.0,
+            None => (),
+        }
+        match self.icmp_code {
+            Some(c) => out[1] = c.0,
+            None => (),
+        }
+
+        rapidhash_v3_seeded(&out, &SECRETS)
+    }
+    pub(crate) fn get_ip(&self) -> Option<IpAddr> {
+        if let Some(layer3) = &self.layer3 {
+            if let Some(src_addr) = layer3.src_addr {
+                return Some(src_addr);
+            }
+        }
+        None
+    }
     pub(crate) fn check_fast(&self, ethernet_packet: &[u8]) -> bool {
         let m1 = match &self.layer3 {
             Some(layer3) => layer3.check(ethernet_packet),
@@ -1065,7 +1301,67 @@ pub(crate) struct Layer4FilterIcmpv6 {
     pub(crate) payload: Option<PayloadMatch>,
 }
 
+pub(crate) fn l4_icmpv6_hash(ethernet_packet: &[u8]) -> u64 {
+    let mut out = [0u8; 2];
+    let ethertype = EtherType::new(u16::from_be_bytes([
+        ethernet_packet[12],
+        ethernet_packet[13],
+    ]));
+    let ip_packet = &ethernet_packet[ETHERNET_HEADER_SIZE..];
+    match ethertype {
+        EtherTypes::Ipv6 => {
+            let protocol = IpNextHeaderProtocol::new(ip_packet[9]);
+            if protocol == IpNextHeaderProtocols::Icmpv6 {
+                let next_header = IpNextHeaderProtocol::new(ip_packet[6]);
+                if next_header == IpNextHeaderProtocols::Icmpv6 {
+                    let icmpv6_packet = &ip_packet[IPV6_HEADER_SIZE..];
+                    // type and code
+                    out[0..2].copy_from_slice(&icmpv6_packet[0..2]);
+                }
+            }
+        }
+        _ => (),
+    }
+    rapidhash_v3_seeded(&out, &SECRETS)
+}
+
 impl Layer4FilterIcmpv6 {
+    pub(crate) fn gen_l2_hash(&self) -> u64 {
+        match &self.layer3 {
+            Some(l3) => match &l3.layer2 {
+                Some(l2) => l2.gen_hash(),
+                None => 0,
+            },
+            None => 0,
+        }
+    }
+    pub(crate) fn gen_l3_hash(&self) -> u64 {
+        match &self.layer3 {
+            Some(l3) => l3.gen_l3_hash(),
+            None => 0,
+        }
+    }
+    pub(crate) fn gen_l4_hash(&self) -> u64 {
+        let mut out = [0u8; 2];
+        match self.icmpv6_type {
+            Some(t) => out[0] = t.0,
+            None => (),
+        }
+        match self.icmpv6_code {
+            Some(c) => out[1] = c.0,
+            None => (),
+        }
+
+        rapidhash_v3_seeded(&out, &SECRETS)
+    }
+    pub(crate) fn get_ip(&self) -> Option<IpAddr> {
+        if let Some(layer3) = &self.layer3 {
+            if let Some(src_addr) = layer3.src_addr {
+                return Some(src_addr);
+            }
+        }
+        None
+    }
     pub(crate) fn check_fast(&self, ethernet_packet: &[u8]) -> bool {
         let m1 = match &self.layer3 {
             Some(layer3) => layer3.check(ethernet_packet),
@@ -1187,6 +1483,32 @@ pub(crate) enum PacketFilter {
 }
 
 impl PacketFilter {
+    pub(crate) fn gen_l2_hash(&self) -> u64 {
+        match self {
+            PacketFilter::Layer2Filter(l2) => l2.gen_hash(),
+            PacketFilter::Layer3Filter(l3) => l3.gen_l2_hash(),
+            PacketFilter::Layer4FilterTcpUdp(tcp_udp) => tcp_udp.gen_l2_hash(),
+            PacketFilter::Layer4FilterIcmp(icmp) => icmp.gen_l2_hash(),
+            PacketFilter::Layer4FilterIcmpv6(icmpv6) => icmpv6.gen_l2_hash(),
+        }
+    }
+    pub(crate) fn gen_l3_hash(&self) -> u64 {
+        match self {
+            PacketFilter::Layer3Filter(l3) => l3.gen_l3_hash(),
+            PacketFilter::Layer4FilterTcpUdp(tcp_udp) => tcp_udp.gen_l3_hash(),
+            PacketFilter::Layer4FilterIcmp(icmp) => icmp.gen_l3_hash(),
+            PacketFilter::Layer4FilterIcmpv6(icmpv6) => icmpv6.gen_l3_hash(),
+            _ => 0,
+        }
+    }
+    pub(crate) fn gen_l4_hash(&self) -> u64 {
+        match self {
+            PacketFilter::Layer4FilterTcpUdp(tcp_udp) => tcp_udp.gen_l4_hash(),
+            PacketFilter::Layer4FilterIcmp(icmp) => icmp.gen_l4_hash(),
+            PacketFilter::Layer4FilterIcmpv6(icmpv6) => icmpv6.gen_l4_hash(),
+            _ => 0,
+        }
+    }
     /// The very fast check function.
     pub(crate) fn check_fast(&self, ethernet_packet: &[u8]) -> bool {
         if ethernet_packet.len() > 0 {
@@ -1218,7 +1540,7 @@ impl PacketFilter {
         }
     }
     #[allow(unused)]
-    pub(crate) fn name(&self) -> String {
+    pub(crate) fn get_name(&self) -> String {
         match self {
             PacketFilter::Layer2Filter(l2) => l2.name.clone(),
             PacketFilter::Layer3Filter(l3) => l3.name.clone(),
@@ -1227,22 +1549,7 @@ impl PacketFilter {
             PacketFilter::Layer4FilterIcmpv6(icmpv6) => icmpv6.name.clone(),
         }
     }
-    pub(crate) fn tcp_udp_ip_port(&self) -> Option<(IpAddr, u16)> {
-        match self {
-            PacketFilter::Layer4FilterTcpUdp(tcp_udp) => {
-                if let Some(layer3) = &tcp_udp.layer3 {
-                    if let Some(src_port) = tcp_udp.src_port {
-                        if let Some(src_addr) = layer3.src_addr {
-                            return Some((src_addr, src_port));
-                        }
-                    }
-                }
-            }
-            _ => (),
-        }
-        None
-    }
-    pub(crate) fn icmp_ip(&self) -> Option<IpAddr> {
+    pub(crate) fn get_icmp_ip(&self) -> Option<IpAddr> {
         match self {
             PacketFilter::Layer4FilterIcmp(icmp) => {
                 if let Some(layer3) = &icmp.layer3 {
