@@ -1202,19 +1202,6 @@ fn scan(
         );
 
         let filter_start_time = Instant::now();
-        let mut filter_l3_hm: HashMap<u64, Vec<Arc<PacketFilter>>> = HashMap::new();
-        for f in &all_filters {
-            let l3_key = f.gen_l3_hash();
-            match filter_l3_hm.get_mut(&l3_key) {
-                Some(value) => {
-                    value.push(f.clone());
-                }
-                None => {
-                    let value = vec![f.clone()];
-                    filter_l3_hm.insert(l3_key, value);
-                }
-            }
-        }
         let mut filter_l4_hm: HashMap<u64, Vec<Arc<PacketFilter>>> = HashMap::new();
         for f in &all_filters {
             let l4_key = f.gen_l4_hash();
@@ -1343,71 +1330,6 @@ fn scan(
             missed_packets.len(),
             match_start_time.elapsed().as_secs_f32()
         );
-
-        /*
-        let mut match_count = 0;
-        for r in &response {
-            for f in &all_filters {
-                if f.check_fast(r) {
-                    if let Some((addr, port)) = f.get_xxp_ip_port() {
-                        if let Some(state) = loop_states.get_ip_port_mut(addr, port) {
-                            match_count += 1;
-
-                            state.recved = true;
-                            let net_info = &state.net_info;
-                            let retries = state.retries;
-                            let addr = net_info.inferred_dst_addr;
-                            let origin_addr = net_info.origin_dst_addr;
-                            let port = state.dst_port;
-                            let cached = state.cached;
-
-                            let port_status = parse_response(r, method)?;
-                            let report = PortReport {
-                                addr,
-                                origin_addr,
-                                port,
-                                status: port_status,
-                                cached,
-                                retries,
-                            };
-                            reports.push(report);
-                            break;
-                        }
-                    } else if let Some(addr) = f.get_icmp_ip() {
-                        if let Some(state) = loop_states.get_ip_mut(addr) {
-                            state.recved = true;
-
-                            let net_info = &state.net_info;
-                            let retries = state.retries;
-                            let addr = net_info.inferred_dst_addr;
-                            let origin_addr = net_info.origin_dst_addr;
-                            let port = state.dst_port;
-                            let cached = state.cached;
-
-                            let port_status = PortStatus::Unreachable;
-                            let report = PortReport {
-                                addr,
-                                origin_addr,
-                                port,
-                                status: port_status,
-                                cached,
-                                retries,
-                            };
-                            reports.push(report);
-                        }
-                    }
-                    break;
-                }
-            }
-        }
-
-        debug!(
-            "send {}, matched {}, cost: {:.3}s",
-            send_count,
-            match_count,
-            match_start_time.elapsed().as_secs_f32()
-        );
-        */
     }
     port_scans.finish(reports);
     Ok(port_scans)
