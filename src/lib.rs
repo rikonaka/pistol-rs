@@ -21,7 +21,6 @@ use pnet::transport::TransportChannelType::Layer3;
 use pnet::transport::TransportSender;
 use pnet::transport::transport_channel;
 use rapidhash::v3::RapidSecrets;
-use rapidhash::v3::rapidhash_v3_seeded;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -1654,43 +1653,62 @@ impl Pistol {
     ///
     /// fn main() {
     /// let mut pistol = Pistol::new();
-    ///     pistol.set_max_retries(1);
-    ///     pistol.set_timeout(0.5);
-    ///     // pistol.set_log_level("debug");
-
+    ///     let mut pistol = Pistol::new();
+    ///     pistol.set_max_retries(2);
+    ///     pistol.set_timeout(1.0);
+    ///     pistol.set_send_rate(SendRate::Custom(10240));
+    ///     pistol.set_log_level("debug");
+    ///
     ///     let src_ipv4 = None;
     ///     let src_port = None;
-    ///     let dst_ports: Vec<u16> = (22..10240).collect();
-    ///     // let dst_ports: Vec<u16> = (22..1024).collect();
-    ///     let targets = vec![Target::new(
-    ///         Ipv4Addr::new(192, 168, 5, 78).into(),
-    ///         // Some(vec![22, 80, 443]),
-    ///         Some(dst_ports),
+    ///     let dst_ports: Vec<u16> = (1..10240).collect();
+    ///     let targets = vec![PortScanTarget::new(
+    ///         IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131)),
+    ///         dst_ports,
+    ///         src_ipv4,
+    ///         src_port,
     ///     )];
-    ///     let ret = pistol.tcp_syn_scan(&targets, src_ipv4, src_port).unwrap();
+    ///     let ret = pistol.tcp_syn_scan(&targets).unwrap();
     ///     println!("{}", ret.as_str(true));
     /// }
     /// ```
     /// The output of pistol tcp syn scan.
     /// ```
-    ///
+    /// +--------+---------------+--------+--------+---------+
+    /// |                     Port Scans                     |
+    /// +--------+---------------+--------+--------+---------+
+    /// |   id   |     addr      |  port  | status | retries |
+    /// +--------+---------------+--------+--------+---------+
+    /// |   1    | 192.168.5.131 |   22   |  open  |    1    |
+    /// +--------+---------------+--------+--------+---------+
+    /// |   2    | 192.168.5.131 |   80   |  open  |    1    |
+    /// +--------+---------------+--------+--------+---------+
+    /// |   3    | 192.168.5.131 |  8080  |  open  |    1    |
+    /// +--------+---------------+--------+--------+---------+
+    /// | start at 2026-12-25 10:37:18                       |
+    /// | finish at 2026-12-25 10:37:20                      |
+    /// | max_retries: 2                                     |
+    /// | layer2 cost: 13.56ms                               |
+    /// | total cost: 2.04s                                  |
+    /// | open ports: 3                                      |
+    /// +--------+---------------+--------+--------+---------+
     /// ```
     ///
     /// Compare the speed with nmap.
     /// ```
-    /// ➜  pistol-rs git:(dev) ✗ time sudo nmap -p 22-10240 -sS 192.168.5.131
-    /// Starting Nmap 7.95 ( https://nmap.org ) at 2026-11-26 16:34 CST
+    /// ➜  pistol-rs git:(dev) ✗ time sudo nmap -T5 -p 1-10240 -sS 192.168.5.131
+    /// Starting Nmap 7.95 ( https://nmap.org ) at 2026-12-25 10:32 CST
     /// Nmap scan report for 192.168.5.131
-    /// Host is up (0.00081s latency).
-    /// Not shown: 10216 closed tcp ports (reset)
+    /// Host is up (0.00022s latency).
+    /// Not shown: 10237 closed tcp ports (reset)
     /// PORT     STATE SERVICE
     /// 22/tcp   open  ssh
     /// 80/tcp   open  http
     /// 8080/tcp open  http-proxy
     /// MAC Address: 00:0C:29:CF:62:2F (VMware)
     ///
-    /// Nmap done: 1 IP address (1 host up) scanned in 14.35 seconds
-    /// sudo nmap -p 22-10240 -sS 192.168.5.131  0.02s user 0.01s system 0% cpu 14.428 total
+    /// Nmap done: 1 IP address (1 host up) scanned in 14.60 seconds
+    /// sudo nmap -T5 -p 1-10240 -sS 192.168.5.131  0.02s user 0.02s system 0% cpu 14.683 total
     /// ```
     pub fn tcp_syn_scan(&mut self, targets: &[PortScanTarget]) -> Result<PortScans, PistolError> {
         self.init_logger();
@@ -1700,6 +1718,7 @@ impl Pistol {
             self.max_retries,
             self.send_rate,
         )?;
+        println!("{:?}", scan_targets);
         let mut ret = scan::tcp_syn_scan(
             scan_targets,
             &self.if_name,
@@ -4244,6 +4263,7 @@ mod tests {
         let mut pistol = Pistol::new();
         pistol.set_max_retries(2);
         pistol.set_timeout(1.5);
+        pistol.set_send_rate(SendRate::Fast);
         // pistol.set_log_level("debug");
 
         let src_ipv4 = None;

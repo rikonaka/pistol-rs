@@ -11,13 +11,15 @@ use prettytable::Row;
 use prettytable::Table;
 use prettytable::row;
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::error;
+use std::time::Instant;
+use tracing::debug;
 use tracing::warn;
 
 pub mod icmp;
@@ -31,6 +33,9 @@ use crate::SendPacketParam;
 use crate::SendRate;
 use crate::error::PistolError;
 use crate::layer::PacketFilter;
+use crate::layer::l4_icmp_hash;
+use crate::layer::l4_icmpv6_hash;
+use crate::layer::l4_tcp_udp_hash;
 use crate::scan::PortStatus;
 use crate::scan::tcp;
 use crate::scan::tcp6;
@@ -521,6 +526,9 @@ fn ping(
                             method,
                         )?;
                         all_filters.extend(filters);
+                        #[cfg(target_os = "linux")]
+                        stream.send_packet_fast(spp)?;
+                        #[cfg(not(target_os = "linux"))]
                         stream.send_packet(spp)?;
 
                         state.retries += 1;
@@ -562,6 +570,9 @@ fn ping(
                             method,
                         )?;
                         all_filters.extend(filters);
+                        #[cfg(target_os = "linux")]
+                        stream.send_packet_fast(spp)?;
+                        #[cfg(not(target_os = "linux"))]
                         stream.send_packet(spp)?;
 
                         state.retries += 1;
@@ -578,47 +589,114 @@ fn ping(
 
         let response = stream.recv_packet(timeout)?;
 
-        for r in &response {
-            for f in &all_filters {
-                if f.check(&r) {
-                    let addr = if let Some(addr) = f.get_icmp_ip() {
-                        // icmp ping or icmpv6 ping
-                        Some(addr)
-                    } else if let Some((addr, _port)) = f.get_xxp_ip_port() {
-                        // tcp ping or udp ping
-                        Some(addr)
-                    } else {
-                        None
-                    };
-
-                    if let Some(addr) = addr {
-                        if let Some(state) = loop_states.get_ip_mut(addr) {
-                            match parse_response(r, method) {
-                                Ok(ps) => {
-                                    state.data_recved = true;
-                                    let dst_addr = state.net_info.inferred_dst_addr;
-                                    let cached = state.net_info.is_cached;
-                                    let retries = state.retries;
-
-                                    let ping_report = PingReport {
-                                        addr: dst_addr,
-                                        status: ps,
-                                        retries,
-                                        cached,
-                                    };
-                                    reports.push(ping_report);
-                                }
-                                Err(e) => {
-                                    error!("parse ping response error: {}", e);
-                                    continue;
-                                }
-                            }
-                        }
-                    }
+        let mut filter_l4_hm: HashMap<u64, Vec<Arc<PacketFilter>>> = HashMap::new();
+        for f in &all_filters {
+            // include tcp, udp and icmp(icmpv6)
+            let l4_key = f.gen_l4_hash();
+            match filter_l4_hm.get_mut(&l4_key) {
+                Some(value) => {
+                    value.push(f.clone());
+                }
+                None => {
+                    let value = vec![f.clone()];
+                    filter_l4_hm.insert(l4_key, value);
                 }
             }
         }
+
+        let mut missed_count = 0;
+        let mut matched_count = 0;
+        let match_start_time = Instant::now();
+        for r in &response {
+            // If we perform l3 hashing here,
+            // we will find that each subset becomes very large,
+            // so we perform l4 hashing here
+            // let l3_hash = l3_hash(r);
+            let l4_tcp_udp_hash = l4_tcp_udp_hash(r, true);
+            let l4_icmp_hash = l4_icmp_hash(r);
+            let l4_icmpv6_hash = l4_icmpv6_hash(r);
+            let l4_hashs = vec![l4_tcp_udp_hash, l4_icmp_hash, l4_icmpv6_hash];
+
+            let mut hash_existed = false;
+            for l4_hash in l4_hashs {
+                match filter_l4_hm.get(&l4_hash) {
+                    Some(fs) => {
+                        hash_existed = true;
+                        for f in fs {
+                            if f.check_fast(r) {
+                                let (only_ip, addr_and_port) = match &(**f) {
+                                    PacketFilter::Layer4FilterTcpUdp(ft) => {
+                                        let ret = match ft.get_ip_and_port() {
+                                            Some(x) => Some(x),
+                                            None => None,
+                                        };
+                                        (false, ret)
+                                    }
+                                    PacketFilter::Layer4FilterIcmp(fi) => {
+                                        let ret = match fi.get_ip() {
+                                            Some(addr) => Some((addr, 0)),
+                                            None => None,
+                                        };
+                                        (true, ret)
+                                    }
+                                    PacketFilter::Layer4FilterIcmpv6(fi6) => {
+                                        let ret = match fi6.get_ip() {
+                                            Some(addr) => Some((addr, 0)),
+                                            None => None,
+                                        };
+                                        (true, ret)
+                                    }
+                                    _ => (true, None),
+                                };
+
+                                if let Some((addr, port)) = addr_and_port {
+                                    let state = if only_ip {
+                                        loop_states.get_ip_mut(addr)
+                                    } else {
+                                        loop_states.get_ip_port_mut(addr, port)
+                                    };
+
+                                    if let Some(state) = state {
+                                        matched_count += 1;
+                                        state.data_recved = true;
+
+                                        let ping_status = parse_response(r, method)?;
+                                        let dst_addr = state.net_info.inferred_dst_addr;
+                                        let cached = state.net_info.is_cached;
+                                        let retries = state.retries;
+
+                                        let ping_report = PingReport {
+                                            addr: dst_addr,
+                                            status: ping_status,
+                                            retries,
+                                            cached,
+                                        };
+                                        reports.push(ping_report);
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    None => (),
+                }
+            }
+
+            if !hash_existed {
+                missed_count += 1;
+            }
+        }
+
+        debug!(
+            "send {}, matched {}, missed: {}, cost: {:.3}s",
+            send_count,
+            matched_count,
+            missed_count,
+            match_start_time.elapsed().as_secs_f32()
+        );
     }
+
     pistol_pings.finish(reports);
     Ok(pistol_pings)
 }
