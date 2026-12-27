@@ -1196,6 +1196,7 @@ fn scan(
 
         let recv_start_time = Instant::now();
         let response = stream.recv_packet(timeout)?;
+        let response_len = response.len();
         debug!(
             "recv {} packet cost: {:.3}s",
             response.len(),
@@ -1313,8 +1314,9 @@ fn scan(
         }
 
         debug!(
-            "send {}, matched {}, missed: {}, cost: {:.3}s",
+            "send {}, recv {}, matched {}, missed: {}, cost: {:.3}s",
             send_count,
+            response_len,
             matched_count,
             missed_count,
             match_start_time.elapsed().as_secs_f32()
