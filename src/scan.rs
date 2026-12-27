@@ -1195,6 +1195,7 @@ fn scan(
         }
 
         let recv_start_time = Instant::now();
+        debug!("start recv packet");
         let response = stream.recv_packet(timeout)?;
         let response_len = response.len();
         debug!(
