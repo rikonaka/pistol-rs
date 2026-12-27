@@ -32,6 +32,8 @@ tracing-subscriber = "0.3.22"
 pnet = { version = "0.35.0", features = ["serde"] }
 chrono = { version = "0.4.43", features = ["serde"] }
 bitcode = { version = "0.6.9", features = ["serde"] }
-netring = { version = "0.32.0", features = ["tokio"] }
 serde = { version = "1.0.228", features = ["derive"] }
 pcapture = { version = "0.3.18", features = ["pcapng", "libpcap"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+netring = { version = "0.32.0", features = ["tokio"] }

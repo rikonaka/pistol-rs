@@ -40,6 +40,7 @@ pub enum PistolError {
     LockVarFailed { e: String },
     #[error("can not found the interface for the destination address {addr}")]
     CanNotFoundInterface { addr: IpAddr },
+    #[cfg(target_os = "linux")]
     #[error("bpf build error")]
     BpfBuildError(#[from] netring::BpfBuildError),
 
@@ -68,6 +69,7 @@ pub enum PistolError {
     /* LIB */
     #[error("can not found the target net info, the target may not be online")]
     CanNotFoundNetInfo,
+    #[cfg(target_os = "linux")]
     #[error("netring error")]
     NetringError(#[from] netring::Error),
 

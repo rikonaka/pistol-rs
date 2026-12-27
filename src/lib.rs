@@ -5,8 +5,11 @@ use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
 use crossbeam_channel::unbounded;
 use dns_lookup::lookup_host;
+#[cfg(target_os = "linux")]
 use netring::BpfFilter;
+#[cfg(target_os = "linux")]
 use netring::Capture as NetringCapture;
+#[cfg(target_os = "linux")]
 use netring::Injector;
 use pcapture::Capture;
 use pnet::datalink;
@@ -467,6 +470,7 @@ struct SendPacketParam {
 }
 
 struct PistolStream {
+    #[cfg(target_os = "linux")]
     l2_senders_fast: HashMap<String, Injector>,
     l2_senders: HashMap<String, L2Sender>,
     l3_senders: HashMap<String, L3Sender>,
@@ -479,6 +483,7 @@ struct PistolStream {
 impl PistolStream {
     fn new() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
             l2_senders_fast: HashMap::new(),
             l2_senders: HashMap::new(),
             l3_senders: HashMap::new(),
@@ -488,7 +493,8 @@ impl PistolStream {
             l2_receiver_count: 0,
         }
     }
-    // Netring version.
+    #[cfg(target_os = "linux")]
+    /// Netring version.
     fn init_sender_layer2_fast(&mut self) -> Result<(), PistolError> {
         for interface in datalink::interfaces() {
             debug!("init l2 fast sender for interface: {}", interface.name);
@@ -754,6 +760,7 @@ impl PistolStream {
         Ok(())
     }
     /// Fast sender, normal receiver.
+    #[cfg(target_os = "linux")]
     fn init_fast(&mut self, filter: Option<BpfFilter>, if_name: &str) -> Result<(), PistolError> {
         self.init_sender_layer3()?;
         self.init_sender_layer2_fast()?;

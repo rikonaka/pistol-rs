@@ -6,7 +6,9 @@ use crossnet::neigh::NeighborCache;
 use crossnet::neigh::get_neighbor_cache;
 use crossnet::route::RouteCache;
 use crossnet::route::get_route_cache;
+#[cfg(target_os = "linux")]
 use netring::BpfFilter;
+#[cfg(target_os = "linux")]
 use netring::BpfFilterBuilder;
 use pnet::datalink;
 use pnet::datalink::MacAddr;
@@ -1346,7 +1348,9 @@ pub(crate) fn tcp_send_test(
     let mut stream = PistolStream::new();
     if use_netring {
         // send with netring, recv with pcapture
+        #[cfg(target_os = "linux")]
         let filter = Some(BpfFilterBuilder::new().src_host(dst_addr).build()?);
+        #[cfg(target_os = "linux")]
         stream.init_fast(filter, if_name)?;
     } else {
         // libpnet version
@@ -1403,6 +1407,7 @@ pub(crate) fn tcp_send_test(
 
                 let spp = spp.clone();
                 if use_netring {
+                    #[cfg(target_os = "linux")]
                     stream.send_packet_fast(spp)?;
                 } else {
                     stream.send_packet(spp)?;
@@ -1440,6 +1445,7 @@ pub(crate) fn tcp_send_test(
 
                 let spp = spp.clone();
                 if use_netring {
+                    #[cfg(target_os = "linux")]
                     stream.send_packet_fast(spp)?;
                 } else {
                     stream.send_packet(spp)?;
