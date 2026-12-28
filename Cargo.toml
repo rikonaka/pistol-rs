@@ -36,4 +36,4 @@ serde = { version = "1.0.228", features = ["derive"] }
 pcapture = { version = "0.3.18", features = ["pcapng", "libpcap"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-netring = { version = "0.32.0", features = ["tokio"] }
+netring = "0.32.0"

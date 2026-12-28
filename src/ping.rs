@@ -70,6 +70,10 @@ impl fmt::Display for PingStatus {
 pub struct PingReport {
     /// The target address of this ping report.
     pub addr: IpAddr,
+    pub original_addr: IpAddr,
+    /// The target address of this ping report.
+    /// If it is 0, it indicates a method like icmp that does not require a port.
+    pub port: u16,
     /// The status of this ping report. If the status is `Up`, it means the target host is considered alive.
     pub status: PingStatus,
     /// The retries times of this ping report. If the status is `Up`, it means at least one of the retries is successful.
@@ -93,20 +97,24 @@ pub struct HostPings {
     pub start_time: DateTime<Local>,
     pub finish_time: DateTime<Local>,
     pub max_retries: usize,
+    pub method: PingMethod,
 }
 
-impl fmt::Display for HostPings {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+impl HostPings {
+    pub fn as_str(&self, ignore_offline: bool) -> String {
         let total_cost = self.finish_time - self.start_time;
 
         let mut table = Table::new();
         table.add_row(Row::new(vec![
-            Cell::new("Pings").style_spec("c").with_hspan(4),
+            Cell::new(&format!("Pings ({})", self.method))
+                .style_spec("c")
+                .with_hspan(5),
         ]));
 
         table.add_row(row![
             c -> "id",
             c -> "addr",
+            c -> "port",
             c -> "status",
             c -> "retries",
         ]);
@@ -122,12 +130,24 @@ impl fmt::Display for HostPings {
         for (_addr, report) in btm_addr {
             match report.status {
                 PingStatus::Up => alive_hosts += 1,
+                PingStatus::Down => {
+                    if ignore_offline {
+                        continue;
+                    }
+                }
                 _ => (),
             }
-            let addr_str = format!("{}", report.addr);
+            let addr_str = format!("{}", report.original_addr);
+            let port_str = if report.port != 0 {
+                format!("{}", report.port)
+            } else {
+                String::from("-")
+            };
             let status_str = format!("{}", report.status);
             let retries_str = format!("{}", report.retries);
-            table.add_row(row![c -> i, c -> addr_str, c -> status_str, c -> retries_str]);
+            table.add_row(
+                row![c -> i, c -> addr_str, c-> port_str, c -> status_str, c -> retries_str],
+            );
             i += 1;
         }
 
@@ -135,7 +155,7 @@ impl fmt::Display for HostPings {
         // table.add_row(Row::new(vec![Cell::new(&help_info).with_hspan(4)]));
 
         let summary1 = format!(
-            "start at: {}, finish at: {}, max_retries: {}",
+            "start at: {}\nfinish at: {}\nmax_retries: {}",
             self.start_time.format("%Y-%m-%d %H:%M:%S"),
             self.finish_time.format("%Y-%m-%d %H:%M:%S"),
             self.max_retries,
@@ -143,23 +163,30 @@ impl fmt::Display for HostPings {
         let layer2_cost_str = time_to_string(self.layer2_cost);
         let total_cost_str = time_to_string(total_cost.to_std().unwrap_or(Duration::ZERO));
         let summary2 = format!(
-            "layer2 cost: {}, total cost: {}, alive hosts: {}",
+            "layer2 cost: {}\ntotal cost: {}\nalive hosts: {}",
             layer2_cost_str, total_cost_str, alive_hosts,
         );
         let summary = format!("{}\n{}", summary1, summary2);
-        table.add_row(Row::new(vec![Cell::new(&summary).with_hspan(4)]));
-        write!(f, "{}", table)
+        table.add_row(Row::new(vec![Cell::new(&summary).with_hspan(5)]));
+        table.to_string()
+    }
+}
+
+impl fmt::Display for HostPings {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.as_str(true))
     }
 }
 
 impl HostPings {
-    pub(crate) fn new(max_retries: usize) -> HostPings {
+    pub(crate) fn new(max_retries: usize, method: PingMethod) -> HostPings {
         HostPings {
             layer2_cost: Duration::ZERO,
             ping_reports: Vec::new(),
             start_time: Local::now(),
             finish_time: Local::now(),
             max_retries,
+            method,
         }
     }
     pub(crate) fn finish(&mut self, ping_reports: Vec<PingReport>) {
@@ -169,7 +196,7 @@ impl HostPings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum PingMethods {
+pub enum PingMethod {
     Syn,
     Ack,
     Udp,
@@ -177,6 +204,20 @@ pub enum PingMethods {
     IcmpTimeStamp,
     IcmpAddressMask,
     Icmpv6Echo,
+}
+impl fmt::Display for PingMethod {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let s = match self {
+            PingMethod::Syn => "TCP SYN",
+            PingMethod::Ack => "TCP ACK",
+            PingMethod::Udp => "UDP",
+            PingMethod::IcmpEcho => "ICMP ECHO",
+            PingMethod::IcmpTimeStamp => "ICMP TIME STAMP",
+            PingMethod::IcmpAddressMask => "ICMP ADDRESS MASK",
+            PingMethod::Icmpv6Echo => "ICMPv6 ECHO",
+        };
+        write!(f, "{}", s)
+    }
 }
 
 fn build_ping_buff(
@@ -187,11 +228,11 @@ fn build_ping_buff(
     src_ipv4: Ipv4Addr,
     src_port: u16,
     if_name: String,
-    method: PingMethods,
+    method: PingMethod,
 ) -> Result<(SendPacketParam, Vec<Arc<PacketFilter>>), PistolError> {
     let build_now = || -> Result<(Arc<[u8]>, Vec<Arc<PacketFilter>>), PistolError> {
         match method {
-            PingMethods::Syn => {
+            PingMethod::Syn => {
                 let dst_port = match dst_port {
                     Some(p) => p,
                     None => SYN_PING_DEFAULT_PORT,
@@ -200,7 +241,7 @@ fn build_ping_buff(
                     tcp::build_syn_scan_packet(dst_ipv4, dst_port, src_ipv4, src_port)?;
                 Ok((buff, filters))
             }
-            PingMethods::Ack => {
+            PingMethod::Ack => {
                 let dst_port = match dst_port {
                     Some(p) => p,
                     None => ACK_PING_DEFAULT_PORT,
@@ -209,7 +250,7 @@ fn build_ping_buff(
                     tcp::build_ack_scan_packet(dst_ipv4, dst_port, src_ipv4, src_port)?;
                 Ok((buff, filters))
             }
-            PingMethods::Udp => {
+            PingMethod::Udp => {
                 let dst_port = match dst_port {
                     Some(p) => p,
                     None => UDP_PING_DEFAULT_PORT,
@@ -218,19 +259,19 @@ fn build_ping_buff(
                     udp::build_udp_scan_packet(dst_ipv4, dst_port, src_ipv4, src_port)?;
                 Ok((buff, filters))
             }
-            PingMethods::IcmpEcho => {
+            PingMethod::IcmpEcho => {
                 let (buff, filters) = icmp::build_icmp_echo_packet(dst_ipv4, src_ipv4)?;
                 Ok((buff, filters))
             }
-            PingMethods::IcmpTimeStamp => {
+            PingMethod::IcmpTimeStamp => {
                 let (buff, filters) = icmp::build_icmp_timestamp_packet(dst_ipv4, src_ipv4)?;
                 Ok((buff, filters))
             }
-            PingMethods::IcmpAddressMask => {
+            PingMethod::IcmpAddressMask => {
                 let (buff, filters) = icmp::build_icmp_address_mask_packet(dst_ipv4, src_ipv4)?;
                 Ok((buff, filters))
             }
-            PingMethods::Icmpv6Echo => {
+            PingMethod::Icmpv6Echo => {
                 return Err(PistolError::PingDetectionMethodError {
                     target: dst_ipv4.into(),
                     method: String::from("icmpv6"),
@@ -245,7 +286,7 @@ fn build_ping_buff(
         dst_mac,
         src_mac,
         l3_payload: buff,
-        eth_type: EtherTypes::Ipv4,
+        ethernet_type: EtherTypes::Ipv4,
         if_name,
         retransmit: 1,
     };
@@ -261,11 +302,11 @@ fn build_ping_buff6(
     src_ipv6: Ipv6Addr,
     src_port: u16,
     if_name: String,
-    method: PingMethods,
+    method: PingMethod,
 ) -> Result<(SendPacketParam, Vec<Arc<PacketFilter>>), PistolError> {
     let build_now = || -> Result<(Arc<[u8]>, Vec<Arc<PacketFilter>>), PistolError> {
         match method {
-            PingMethods::Syn => {
+            PingMethod::Syn => {
                 let dst_port = match dst_port {
                     Some(p) => p,
                     None => SYN_PING_DEFAULT_PORT,
@@ -274,7 +315,7 @@ fn build_ping_buff6(
                     tcp6::build_syn_scan_packet(dst_ipv6, dst_port, src_ipv6, src_port)?;
                 Ok((buff, filters))
             }
-            PingMethods::Ack => {
+            PingMethod::Ack => {
                 let dst_port = match dst_port {
                     Some(p) => p,
                     None => ACK_PING_DEFAULT_PORT,
@@ -283,7 +324,7 @@ fn build_ping_buff6(
                     tcp6::build_ack_scan_packet(dst_ipv6, dst_port, src_ipv6, src_port)?;
                 Ok((buff, filters))
             }
-            PingMethods::Udp => {
+            PingMethod::Udp => {
                 let dst_port = match dst_port {
                     Some(p) => p,
                     None => UDP_PING_DEFAULT_PORT,
@@ -292,7 +333,7 @@ fn build_ping_buff6(
                     udp6::send_udp_scan_packet(dst_ipv6, dst_port, src_ipv6, src_port)?;
                 Ok((buff, filters))
             }
-            PingMethods::IcmpEcho | PingMethods::IcmpTimeStamp | PingMethods::IcmpAddressMask => {
+            PingMethod::IcmpEcho | PingMethod::IcmpTimeStamp | PingMethod::IcmpAddressMask => {
                 warn!(
                     "run IcmpEcho/IcmpTimeStamp/IcmpAddressMask as Icmpv6Echo ping method on ipv6 target"
                 );
@@ -301,7 +342,7 @@ fn build_ping_buff6(
                     method: String::from("icmp"),
                 });
             }
-            PingMethods::Icmpv6Echo => {
+            PingMethod::Icmpv6Echo => {
                 let (buff, filters) = icmpv6::send_icmpv6_ping_packet(dst_ipv6, src_ipv6)?;
                 Ok((buff, filters))
             }
@@ -314,7 +355,7 @@ fn build_ping_buff6(
         dst_mac,
         src_mac,
         l3_payload: buff,
-        eth_type: EtherTypes::Ipv4,
+        ethernet_type: EtherTypes::Ipv4,
         if_name,
         retransmit: 1,
     };
@@ -322,10 +363,10 @@ fn build_ping_buff6(
     Ok((spp, filters))
 }
 
-fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus, PistolError> {
+fn parse_response(eth_response: &[u8], method: PingMethod) -> Result<PingStatus, PistolError> {
     let parse_ipv4 = |src_ipv4: Ipv4Addr| -> Result<PingStatus, PistolError> {
         match method {
-            PingMethods::Syn => {
+            PingMethod::Syn => {
                 let port_status = tcp::parse_syn_scan_response(eth_response)?;
                 let ping_status = match port_status {
                     PortStatus::Open => PingStatus::Up,
@@ -333,7 +374,7 @@ fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus
                 };
                 Ok(ping_status)
             }
-            PingMethods::Ack => {
+            PingMethod::Ack => {
                 let port_status = tcp::parse_ack_scan_response(eth_response)?;
                 let ping_status = match port_status {
                     PortStatus::Unfiltered => PingStatus::Up,
@@ -341,7 +382,7 @@ fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus
                 };
                 Ok(ping_status)
             }
-            PingMethods::Udp => {
+            PingMethod::Udp => {
                 let port_status = udp::parse_udp_scan_response(eth_response)?;
                 let ping_status = match port_status {
                     PortStatus::Open => PingStatus::Up,
@@ -350,19 +391,19 @@ fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus
                 };
                 Ok(ping_status)
             }
-            PingMethods::IcmpEcho => {
+            PingMethod::IcmpEcho => {
                 let ping_status = icmp::parse_icmp_echo_response(eth_response)?;
                 Ok(ping_status)
             }
-            PingMethods::IcmpTimeStamp => {
+            PingMethod::IcmpTimeStamp => {
                 let ping_status = icmp::parse_icmp_timestamp_response(eth_response)?;
                 Ok(ping_status)
             }
-            PingMethods::IcmpAddressMask => {
+            PingMethod::IcmpAddressMask => {
                 let ping_status = icmp::parse_icmp_address_mask_response(eth_response)?;
                 Ok(ping_status)
             }
-            PingMethods::Icmpv6Echo => Err(PistolError::PingDetectionMethodError {
+            PingMethod::Icmpv6Echo => Err(PistolError::PingDetectionMethodError {
                 target: src_ipv4.into(),
                 method: String::from("icmpv6"),
             }),
@@ -370,7 +411,7 @@ fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus
     };
     let parse_ipv6 = |src_ipv6: Ipv6Addr| -> Result<PingStatus, PistolError> {
         match method {
-            PingMethods::Syn => {
+            PingMethod::Syn => {
                 let port_status = tcp6::parse_syn_scan_response(eth_response)?;
                 let ping_status = match port_status {
                     PortStatus::Open => PingStatus::Up,
@@ -378,7 +419,7 @@ fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus
                 };
                 Ok(ping_status)
             }
-            PingMethods::Ack => {
+            PingMethod::Ack => {
                 let port_status = tcp6::parse_ack_scan_response(eth_response)?;
                 let ping_status = match port_status {
                     PortStatus::Unfiltered => PingStatus::Up,
@@ -386,7 +427,7 @@ fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus
                 };
                 Ok(ping_status)
             }
-            PingMethods::Udp => {
+            PingMethod::Udp => {
                 let port_status = udp6::parse_udp_scan_response(eth_response)?;
                 let ping_status = match port_status {
                     PortStatus::Open => PingStatus::Up,
@@ -395,7 +436,7 @@ fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus
                 };
                 Ok(ping_status)
             }
-            PingMethods::IcmpEcho | PingMethods::IcmpTimeStamp | PingMethods::IcmpAddressMask => {
+            PingMethod::IcmpEcho | PingMethod::IcmpTimeStamp | PingMethod::IcmpAddressMask => {
                 warn!(
                     "run IcmpEcho/IcmpTimeStamp/IcmpAddressMask as Icmpv6Echo ping method on ipv6 target"
                 );
@@ -404,7 +445,7 @@ fn parse_response(eth_response: &[u8], method: PingMethods) -> Result<PingStatus
                     method: String::from("icmp"),
                 });
             }
-            PingMethods::Icmpv6Echo => {
+            PingMethod::Icmpv6Echo => {
                 let ping_status = icmpv6::parse_icmpv6_ping_response(eth_response)?;
                 Ok(ping_status)
             }
@@ -446,40 +487,44 @@ struct PingState {
 
 fn ping(
     ping_targets: Vec<PingTargetWithNetInfo>,
-    method: PingMethods,
+    method: PingMethod,
     if_name: &str,
     timeout: Duration,
     max_retries: usize,
     send_rate: SendRate,
 ) -> Result<HostPings, PistolError> {
     let mut stream = PistolStream::new();
+    #[cfg(target_os = "linux")]
+    stream.init_fast(None, if_name)?;
+    #[cfg(not(target_os = "linux"))]
     stream.init(Some(String::from("tcp or udp or icmp or icmp6")), if_name)?;
 
-    let mut pistol_pings = HostPings::new(max_retries);
+    let mut pistol_pings = HostPings::new(max_retries, method);
     let mut reports = Vec::new();
 
     let mut loop_states = LoopStates::default();
     for pt in ping_targets {
         let ni = pt.net_info;
         if ni.is_valid {
-            for dst_port in pt.dst_ports {
-                let dst_addr = ni.origin_dst_addr;
-                let state = PingState {
-                    retries: 0,
-                    data_recved: false,
-                    net_info: ni.clone(),
-                    dst_port,
-                    src_port: pt.src_port,
-                };
-                loop_states.insert_ip(dst_addr, state);
+            let state = PingState {
+                retries: 0,
+                data_recved: false,
+                net_info: ni.clone(),
+                dst_port: pt.dst_port,
+                src_port: pt.src_port,
+            };
+            if pt.dst_port == 0 {
+                loop_states.insert_ip(ni.inferred_dst_addr, state);
+            } else {
+                loop_states.insert_ip_port(ni.inferred_dst_addr, pt.dst_port, state);
             }
         }
     }
 
     let no_port_vec = vec![
-        PingMethods::IcmpEcho,
-        PingMethods::IcmpTimeStamp,
-        PingMethods::Icmpv6Echo,
+        PingMethod::IcmpEcho,
+        PingMethod::IcmpTimeStamp,
+        PingMethod::Icmpv6Echo,
     ];
 
     loop {
@@ -511,10 +556,10 @@ fn ping(
                         }
                     };
 
-                    let dst_port = if !no_port_vec.contains(&method) {
-                        Some(dst_port)
-                    } else {
+                    let dst_port = if no_port_vec.contains(&method) {
                         None
+                    } else {
+                        Some(dst_port)
                     };
 
                     if state.retries < max_retries
@@ -555,7 +600,7 @@ fn ping(
                     };
 
                     let dst_port =
-                        if method != PingMethods::IcmpEcho && method != PingMethods::Icmpv6Echo {
+                        if method != PingMethod::IcmpEcho && method != PingMethod::Icmpv6Echo {
                             dst_port
                         } else {
                             None
@@ -588,6 +633,7 @@ fn ping(
         }
 
         let response = stream.recv_packet(timeout)?;
+        let response_len = response.len();
 
         let mut filter_l4_hm: HashMap<u64, Vec<Arc<PacketFilter>>> = HashMap::new();
         for f in &all_filters {
@@ -660,13 +706,20 @@ fn ping(
                                         matched_count += 1;
                                         state.data_recved = true;
 
-                                        let ping_status = parse_response(r, method)?;
-                                        let dst_addr = state.net_info.inferred_dst_addr;
+                                        let net_info = &state.net_info;
+                                        let addr = net_info.inferred_dst_addr;
+                                        let original_addr = net_info.original_dst_addr;
+
                                         let cached = state.net_info.is_cached;
                                         let retries = state.retries;
+                                        let dst_port = state.dst_port;
+
+                                        let ping_status = parse_response(r, method)?;
 
                                         let ping_report = PingReport {
-                                            addr: dst_addr,
+                                            addr,
+                                            original_addr,
+                                            port: dst_port,
                                             status: ping_status,
                                             retries,
                                             cached,
@@ -689,8 +742,9 @@ fn ping(
         }
 
         debug!(
-            "send {}, matched {}, missed: {}, cost: {:.3}s",
+            "send {}, recved {}, matched {}, missed: {}, cost: {:.3}s",
             send_count,
+            response_len,
             matched_count,
             missed_count,
             match_start_time.elapsed().as_secs_f32()
@@ -710,7 +764,7 @@ pub(crate) fn tcp_syn_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        PingMethods::Syn,
+        PingMethod::Syn,
         if_name,
         timeout,
         max_retries,
@@ -727,7 +781,7 @@ pub(crate) fn tcp_ack_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        PingMethods::Ack,
+        PingMethod::Ack,
         if_name,
         timeout,
         max_retries,
@@ -744,7 +798,7 @@ pub(crate) fn udp_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        PingMethods::Udp,
+        PingMethod::Udp,
         if_name,
         timeout,
         max_retries,
@@ -761,7 +815,7 @@ pub(crate) fn icmp_echo_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        PingMethods::IcmpEcho,
+        PingMethod::IcmpEcho,
         if_name,
         timeout,
         max_retries,
@@ -778,7 +832,7 @@ pub(crate) fn icmp_timestamp_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        PingMethods::IcmpTimeStamp,
+        PingMethod::IcmpTimeStamp,
         if_name,
         timeout,
         max_retries,
@@ -795,7 +849,7 @@ pub(crate) fn icmp_address_mask_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        PingMethods::IcmpAddressMask,
+        PingMethod::IcmpAddressMask,
         if_name,
         timeout,
         max_retries,
@@ -812,7 +866,7 @@ pub(crate) fn icmpv6_ping(
 ) -> Result<HostPings, PistolError> {
     ping(
         ping_targets,
-        PingMethods::Icmpv6Echo,
+        PingMethod::Icmpv6Echo,
         if_name,
         timeout,
         max_retries,

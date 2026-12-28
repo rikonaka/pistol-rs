@@ -285,8 +285,8 @@ pub(crate) fn get_scan_line(
             is_valid: true,
             is_cached: true,
             is_loopback,
-            origin_dst_addr: dst_addr,
-            origin_src_addr: Some(src_addr),
+            original_dst_addr: dst_addr,
+            original_src_addr: Some(src_addr),
         };
         let trace_target = TraceTargetWithNetInfo {
             net_info: net_info.clone(),
@@ -440,7 +440,7 @@ fn send_seq_probes(
                     let spp = SendPacketParam {
                         dst_mac,
                         src_mac,
-                        eth_type: EtherTypes::Ipv4,
+                        ethernet_type: EtherTypes::Ipv4,
                         l3_payload: buff,
                         if_name: if_name.to_string(),
                         retransmit: 1,
@@ -584,7 +584,7 @@ fn send_ie_probes(
                     let spp = SendPacketParam {
                         dst_mac,
                         src_mac,
-                        eth_type: EtherTypes::Ipv4,
+                        ethernet_type: EtherTypes::Ipv4,
                         l3_payload: buff,
                         if_name: if_name.to_string(),
                         retransmit: 1,
@@ -687,7 +687,7 @@ fn send_ecn_probe(
     let spp = SendPacketParam {
         dst_mac,
         src_mac,
-        eth_type: EtherTypes::Ipv4,
+        ethernet_type: EtherTypes::Ipv4,
         l3_payload: buff.clone(),
         if_name: if_name.to_string(),
         retransmit: 1,
@@ -842,7 +842,7 @@ fn send_tx_probes(
                     let spp = SendPacketParam {
                         dst_mac,
                         src_mac,
-                        eth_type: EtherTypes::Ipv4,
+                        ethernet_type: EtherTypes::Ipv4,
                         l3_payload: buff.clone(),
                         if_name: if_name.to_string(),
                         retransmit: 1,
@@ -966,7 +966,7 @@ fn send_u1_probe(
         let spp = SendPacketParam {
             dst_mac,
             src_mac,
-            eth_type: EtherTypes::Ipv4,
+            ethernet_type: EtherTypes::Ipv4,
             l3_payload: buff.clone(),
             if_name: if_name.to_string(),
             retransmit: 1,

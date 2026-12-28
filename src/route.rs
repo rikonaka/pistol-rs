@@ -13,6 +13,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::net::IpAddr;
 use std::net::Ipv4Addr;
+use std::net::Ipv6Addr;
 use std::time::Duration;
 use std::time::Instant;
 use tracing::debug;
@@ -53,8 +54,8 @@ pub(crate) struct NetInfo {
     /// Original user input destination IP address,
     /// which may be the same as infer_dst_addr if user input a valid IP address,
     /// or may be different if user input a hostname or an invalid IP address.
-    pub origin_dst_addr: IpAddr,
-    pub origin_src_addr: Option<IpAddr>,
+    pub original_dst_addr: IpAddr,
+    pub original_src_addr: Option<IpAddr>,
 }
 
 impl NetInfo {
@@ -69,8 +70,8 @@ impl NetInfo {
             is_cached: true,
             is_valid: false,
             is_loopback: false,
-            origin_dst_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            origin_src_addr: None,
+            original_dst_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            original_src_addr: None,
         }
     }
 }
@@ -219,27 +220,37 @@ fn detect_mac(
     }
 }
 
-fn is_host_address(addr: IpAddr) -> bool {
-    for it in interfaces() {
-        for ipn in it.ips {
+/// If it is the IP address of the local machine, return the localhost interface.
+fn is_local_address(addr: IpAddr) -> Option<NetworkInterface> {
+    let mut is_local = false;
+    let interfaces = interfaces();
+    for it in &interfaces {
+        for ipn in &it.ips {
             if ipn.ip() == addr {
-                return true;
+                is_local = true;
             }
         }
     }
-    false
+    if is_local {
+        for it in &interfaces {
+            if it.is_loopback() {
+                return Some(it.clone());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
 struct InferIntermediate {
-    dst: IpAddr,
-    src: Option<IpAddr>,
+    original_dst_addr: IpAddr,
+    original_src_addr: Option<IpAddr>,
     inferred_dst_addr: IpAddr,
     inferred_src_addr: IpAddr,
     inferred_dst_mac: Option<MacAddr>,
     inferred_src_mac: MacAddr,
     inferred_interface: NetworkInterface,
-    if_name: String,
+    inferred_interface_name: String,
 }
 
 pub(crate) fn infer_net_info_multi(
@@ -255,128 +266,154 @@ pub(crate) fn infer_net_info_multi(
     let route_cache = get_route_cache()?;
 
     for (dst, src) in infer_targets {
-        if is_host_address(*dst) {
-            continue;
-        }
+        let ii = match is_local_address(*dst) {
+            Some(inferred_interface) => {
+                // The target IP is the local IP address,
+                // which is converted to 127.0.0.1, and the same MAC address will used.
+                let inferred_dst_addr = if dst.is_ipv4() {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    IpAddr::V6(Ipv6Addr::LOCALHOST)
+                };
+                let inferred_src_addr = inferred_dst_addr;
 
-        let route = match route_cache.search_route(dst) {
-            Some(nr) => nr,
-            None => {
-                // Return default route if no route found,
-                // but we need to check if the default route is valid.
-                match route_cache.get_default_route() {
-                    Some(dr) => dr,
-                    None => return Err(PistolError::CanNotFoundRoute { dst: *dst }),
+                // only obtain the name from the returned interface
+                let inferred_src_mac = MacAddr::zero();
+                let inferred_dst_mac = Some(inferred_src_mac);
+                let inferred_interface_name = inferred_interface.name.clone();
+                let inferred_interface = inferred_interface;
+                InferIntermediate {
+                    original_dst_addr: *dst,
+                    original_src_addr: *src,
+                    inferred_dst_addr,
+                    inferred_src_addr,
+                    inferred_dst_mac,
+                    inferred_src_mac,
+                    inferred_interface,
+                    inferred_interface_name,
                 }
             }
-        };
-
-        let inferred_dst_mac = match &route.gateway {
-            Some(nra) => {
-                // If the route has a gateway,
-                // means the destination is not in the same subnet,
-                // we need to use the gateway's mac address as the destination mac address.
-                match nra {
-                    NetRouteAddr::IpPool(_p) => {
-                        // The route addr can not be IpPool.
-                        return Err(PistolError::RouteAddrTypeError);
+            None => {
+                let route = match route_cache.search_route(dst) {
+                    Some(nr) => nr,
+                    None => {
+                        // Return default route if no route found,
+                        // but we need to check if the default route is valid.
+                        match route_cache.get_default_route() {
+                            Some(dr) => dr,
+                            None => return Err(PistolError::CanNotFoundRoute { dst: *dst }),
+                        }
                     }
-                    NetRouteAddr::IpAddr(route_addr) => {
-                        match neigh_cache.search_mac(route_addr) {
-                            Some(route_mac) => {
-                                let mac = crossnet_mac_convert(&route_mac)?;
+                };
+
+                let inferred_dst_mac = match &route.gateway {
+                    Some(nra) => {
+                        // If the route has a gateway,
+                        // means the destination is not in the same subnet,
+                        // we need to use the gateway's mac address as the destination mac address.
+                        match nra {
+                            NetRouteAddr::IpPool(_p) => {
+                                // The route addr can not be IpPool.
+                                return Err(PistolError::RouteAddrTypeError);
+                            }
+                            NetRouteAddr::IpAddr(route_addr) => {
+                                match neigh_cache.search_mac(route_addr) {
+                                    Some(route_mac) => {
+                                        let mac = crossnet_mac_convert(&route_mac)?;
+                                        Some(mac)
+                                    }
+                                    None => {
+                                        // send arp(ipv4) or ndp(ipv6) to get the mac address of the gateway
+                                        None
+                                    }
+                                }
+                            }
+                            NetRouteAddr::MacAddr(route_mac) => {
+                                // The route addr is a mac address, we can use it directly.
+                                let mac = crossnet_mac_convert(route_mac)?;
+                                Some(mac)
+                            }
+                        }
+                    }
+                    None => {
+                        match neigh_cache.search_mac(&dst) {
+                            Some(mac) => {
+                                let mac = crossnet_mac_convert(&mac)?;
                                 Some(mac)
                             }
                             None => {
-                                // send arp(ipv4) or ndp(ipv6) to get the mac address of the gateway
+                                // send arp(ipv4) or ndp(ipv6) to get the mac address of the destination
                                 None
                             }
                         }
                     }
-                    NetRouteAddr::MacAddr(route_mac) => {
-                        // The route addr is a mac address, we can use it directly.
-                        let mac = crossnet_mac_convert(route_mac)?;
-                        Some(mac)
-                    }
-                }
-            }
-            None => {
-                match neigh_cache.search_mac(&dst) {
-                    Some(mac) => {
-                        let mac = crossnet_mac_convert(&mac)?;
-                        Some(mac)
-                    }
+                };
+
+                let (ii, si) = infer_interface(*dst, *src, &neigh_cache, &route_cache)?;
+                let inferred_interface = match ii {
+                    Some(i) => i,
+                    None => return Err(PistolError::CanNotFoundInterface { addr: *dst }),
+                };
+
+                let if_name = inferred_interface.name.clone();
+
+                let inferred_src_mac = match inferred_interface.mac {
+                    Some(mac) => mac,
+                    None => return Err(PistolError::CanNotFoundSrcMacAddress),
+                };
+
+                // If the route has a gateway,
+                // we need to use the gateway's IP address as the destination IP address.
+                let inferred_dst_addr = match &route.gateway {
+                    Some(nra) => match nra {
+                        NetRouteAddr::IpAddr(route_addr) => route_addr.clone(),
+                        _ => *dst,
+                    },
+                    None => *dst,
+                };
+
+                let inferred_src_addr = match src {
+                    Some(s) => *s,
                     None => {
-                        // send arp(ipv4) or ndp(ipv6) to get the mac address of the destination
-                        None
+                        // If user did not specify source IP address,
+                        // we will use the IP address of the selected interface.
+                        si
                     }
+                };
+
+                InferIntermediate {
+                    original_dst_addr: *dst,
+                    original_src_addr: *src,
+                    inferred_dst_addr,
+                    inferred_src_addr,
+                    inferred_dst_mac,
+                    inferred_src_mac,
+                    inferred_interface,
+                    inferred_interface_name: if_name,
                 }
             }
-        };
-
-        let (ii, si) = infer_interface(*dst, *src, &neigh_cache, &route_cache)?;
-        let inferred_interface = match ii {
-            Some(i) => i,
-            None => return Err(PistolError::CanNotFoundInterface { addr: *dst }),
-        };
-
-        let if_name = inferred_interface.name.clone();
-
-        let inferred_src_mac = match inferred_interface.mac {
-            Some(mac) => mac,
-            None => return Err(PistolError::CanNotFoundSrcMacAddress),
-        };
-
-        // If the route has a gateway,
-        // we need to use the gateway's IP address as the destination IP address.
-        let inferred_dst_addr = match &route.gateway {
-            Some(nra) => match nra {
-                NetRouteAddr::IpAddr(route_addr) => route_addr.clone(),
-                _ => *dst,
-            },
-            None => *dst,
-        };
-
-        let inferred_src_addr = match src {
-            Some(s) => *s,
-            None => {
-                // If user did not specify source IP address,
-                // we will use the IP address of the selected interface.
-                si
-            }
-        };
-
-        let ii = InferIntermediate {
-            dst: *dst,
-            src: *src,
-            inferred_dst_addr,
-            inferred_src_addr,
-            inferred_dst_mac,
-            inferred_src_mac,
-            inferred_interface,
-            if_name,
         };
 
         primary_vec.push(ii);
     }
 
-    let mut pending_mac_scan_targets: HashMap<String, Vec<MacScanTarget>> = HashMap::new();
+    let mut pending_scan: HashMap<String, Vec<MacScanTarget>> = HashMap::new();
     for ii in &primary_vec {
         match ii.inferred_dst_mac {
             Some(_) => (),
             None => {
                 let mt = MacScanTarget {
-                    dst_addr: ii.dst,
-                    src_addr: ii.src,
-                    origin: None,
+                    dst_addr: ii.original_dst_addr,
+                    src_addr: ii.original_src_addr,
+                    original: None,
                 };
 
-                match pending_mac_scan_targets.get_mut(&ii.if_name) {
+                match pending_scan.get_mut(&ii.inferred_interface_name) {
                     Some(v) => {
                         v.push(mt);
                     }
                     None => {
-                        pending_mac_scan_targets.insert(ii.if_name.clone(), vec![mt]);
+                        pending_scan.insert(ii.inferred_interface_name.clone(), vec![mt]);
                     }
                 }
             }
@@ -385,7 +422,7 @@ pub(crate) fn infer_net_info_multi(
 
     let mut ip_mac_hm = HashMap::new();
     // scan all host here instead of scan individul
-    for (if_name, targets) in &pending_mac_scan_targets {
+    for (if_name, targets) in &pending_scan {
         let mac_scan_ret = mac_scan(targets, if_name, timeout, max_retries, send_rate)?;
 
         for r in mac_scan_ret.mac_reports {
@@ -405,8 +442,8 @@ pub(crate) fn infer_net_info_multi(
         let cost = start.elapsed();
         let is_valid = true;
         let is_loopback = ii.inferred_interface.is_loopback();
-        let origin_dst_addr = ii.dst;
-        let origin_src_addr = ii.src;
+        let origin_dst_addr = ii.original_dst_addr;
+        let origin_src_addr = ii.original_src_addr;
         let mut is_cached = true;
         // If the mac can be found in the cache,
         // the cached result will be used;
@@ -436,8 +473,8 @@ pub(crate) fn infer_net_info_multi(
             is_cached,
             is_valid,
             is_loopback,
-            origin_dst_addr,
-            origin_src_addr,
+            original_dst_addr: origin_dst_addr,
+            original_src_addr: origin_src_addr,
         };
 
         rets.insert(origin_dst_addr, ni);
@@ -454,124 +491,149 @@ pub(crate) fn infer_net_info(
     let start = Instant::now();
     let mut is_cached = true;
 
-    if is_host_address(dst) {
-        return Ok(None);
-    }
+    match is_local_address(dst) {
+        Some(inferred_interface) => {
+            // The target IP is the local IP address,
+            // which is converted to 127.0.0.1, and the same MAC address will used.
+            let inferred_dst_addr = if dst.is_ipv4() {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            };
+            let inferred_src_addr = inferred_dst_addr;
 
-    let neigh_cache = get_neighbor_cache()?;
-    let route_cache = get_route_cache()?;
+            // only obtain the name from the returned interface
+            let inferred_src_mac = MacAddr::zero();
+            let inferred_dst_mac = inferred_src_mac;
 
-    debug!("infer_net_info: dst: {}, src: {:?}", dst, src);
+            let ni = NetInfo {
+                inferred_dst_mac,
+                inferred_src_mac,
+                inferred_dst_addr,
+                inferred_src_addr,
+                inferred_interface,
+                cost: start.elapsed(),
+                is_cached,
+                is_valid: true,
+                is_loopback: true,
+                original_dst_addr: dst,
+                original_src_addr: src,
+            };
 
-    let route = match route_cache.search_route(&dst) {
-        Some(nr) => nr,
-        None => {
-            // Return default route if no route found,
-            // but we need to check if the default route is valid.
-            match route_cache.get_default_route() {
-                Some(dr) => dr,
-                None => return Err(PistolError::CanNotFoundRoute { dst }),
-            }
+            Ok(Some(ni))
         }
-    };
-    // println!("{route}");
+        None => {
+            let neigh_cache = get_neighbor_cache()?;
+            let route_cache = get_route_cache()?;
 
-    let if_name = "all";
+            debug!("infer_net_info: dst: {}, src: {:?}", dst, src);
 
-    let inferred_dst_mac = match &route.gateway {
-        Some(nra) => {
-            // If the route has a gateway,
-            // means the destination is not in the same subnet,
-            // we need to use the gateway's mac address as the destination mac address.
-            match nra {
-                NetRouteAddr::IpPool(_p) => {
-                    // The route addr can not be IpPool.
-                    return Err(PistolError::RouteAddrTypeError);
+            let route = match route_cache.search_route(&dst) {
+                Some(nr) => nr,
+                None => {
+                    // Return default route if no route found,
+                    // but we need to check if the default route is valid.
+                    match route_cache.get_default_route() {
+                        Some(dr) => dr,
+                        None => return Err(PistolError::CanNotFoundRoute { dst }),
+                    }
                 }
-                NetRouteAddr::IpAddr(route_addr) => {
-                    match neigh_cache.search_mac(route_addr) {
-                        Some(route_mac) => crossnet_mac_convert(&route_mac)?,
+            };
+            // println!("{route}");
+
+            let if_name = "all";
+
+            let inferred_dst_mac = match &route.gateway {
+                Some(nra) => {
+                    // If the route has a gateway,
+                    // means the destination is not in the same subnet,
+                    // we need to use the gateway's mac address as the destination mac address.
+                    match nra {
+                        NetRouteAddr::IpPool(_p) => {
+                            // The route addr can not be IpPool.
+                            return Err(PistolError::RouteAddrTypeError);
+                        }
+                        NetRouteAddr::IpAddr(route_addr) => {
+                            match neigh_cache.search_mac(route_addr) {
+                                Some(route_mac) => crossnet_mac_convert(&route_mac)?,
+                                None => {
+                                    // send arp(ipv4) or ndp(ipv6) to get the mac address of the gateway
+                                    is_cached = false;
+                                    match detect_mac(*route_addr, if_name, timeout)? {
+                                        Some(mac) => mac,
+                                        None => return Ok(None),
+                                    }
+                                }
+                            }
+                        }
+                        NetRouteAddr::MacAddr(route_mac) => {
+                            // The route addr is a mac address, we can use it directly.
+                            crossnet_mac_convert(route_mac)?
+                        }
+                    }
+                }
+                None => {
+                    match neigh_cache.search_mac(&dst) {
+                        Some(mac) => crossnet_mac_convert(&mac)?,
                         None => {
-                            // send arp(ipv4) or ndp(ipv6) to get the mac address of the gateway
+                            // send arp(ipv4) or ndp(ipv6) to get the mac address of the destination
                             is_cached = false;
-                            match detect_mac(*route_addr, if_name, timeout)? {
+                            match detect_mac(dst, if_name, timeout)? {
                                 Some(mac) => mac,
                                 None => return Ok(None),
                             }
                         }
                     }
                 }
-                NetRouteAddr::MacAddr(route_mac) => {
-                    // The route addr is a mac address, we can use it directly.
-                    crossnet_mac_convert(route_mac)?
-                }
-            }
-        }
-        None => {
-            match neigh_cache.search_mac(&dst) {
-                Some(mac) => crossnet_mac_convert(&mac)?,
+            };
+
+            let (ii, si) = infer_interface(dst, src, &neigh_cache, &route_cache)?;
+            let inferred_interface = match ii {
+                Some(i) => i,
+                None => return Err(PistolError::CanNotFoundInterface { addr: dst }),
+            };
+
+            let inferred_src_mac = match inferred_interface.mac {
+                Some(mac) => mac,
+                None => return Err(PistolError::CanNotFoundSrcMacAddress),
+            };
+
+            // If the route has a gateway,
+            // we need to use the gateway's IP address as the destination IP address.
+            let inferred_dst_addr = match &route.gateway {
+                Some(nra) => match nra {
+                    NetRouteAddr::IpAddr(route_addr) => route_addr.clone(),
+                    _ => dst,
+                },
+                None => dst,
+            };
+
+            let inferred_src_addr = match src {
+                Some(s) => s,
                 None => {
-                    // send arp(ipv4) or ndp(ipv6) to get the mac address of the destination
-                    is_cached = false;
-                    match detect_mac(dst, if_name, timeout)? {
-                        Some(mac) => mac,
-                        None => return Ok(None),
-                    }
+                    // If user did not specify source IP address,
+                    // we will use the IP address of the selected interface.
+                    si
                 }
-            }
+            };
+            let is_loopback = inferred_interface.is_loopback();
+
+            let ni = NetInfo {
+                inferred_dst_mac,
+                inferred_src_mac,
+                inferred_dst_addr,
+                inferred_src_addr,
+                inferred_interface,
+                cost: start.elapsed(),
+                is_cached,
+                is_valid: true,
+                is_loopback,
+                original_dst_addr: dst,
+                original_src_addr: src,
+            };
+            Ok(Some(ni))
         }
-    };
-
-    let (ii, si) = infer_interface(dst, src, &neigh_cache, &route_cache)?;
-    let inferred_interface = match ii {
-        Some(i) => i,
-        None => return Err(PistolError::CanNotFoundInterface { addr: dst }),
-    };
-
-    let inferred_src_mac = match inferred_interface.mac {
-        Some(mac) => mac,
-        None => return Err(PistolError::CanNotFoundSrcMacAddress),
-    };
-
-    // If the route has a gateway,
-    // we need to use the gateway's IP address as the destination IP address.
-    let inferred_dst_addr = match &route.gateway {
-        Some(nra) => match nra {
-            NetRouteAddr::IpAddr(route_addr) => route_addr.clone(),
-            _ => dst,
-        },
-        None => dst,
-    };
-
-    let inferred_src_addr = match src {
-        Some(s) => s,
-        None => {
-            // If user did not specify source IP address,
-            // we will use the IP address of the selected interface.
-            si
-        }
-    };
-
-    let cost = start.elapsed();
-    let is_valid = true;
-    let is_loopback = inferred_interface.is_loopback();
-    let origin_dst_addr = dst;
-    let origin_src_addr = src;
-
-    let ni = NetInfo {
-        inferred_dst_mac,
-        inferred_src_mac,
-        inferred_dst_addr,
-        inferred_src_addr,
-        inferred_interface,
-        cost,
-        is_cached,
-        is_valid,
-        is_loopback,
-        origin_dst_addr,
-        origin_src_addr,
-    };
-    Ok(Some(ni))
+    }
 }
 
 #[cfg(test)]

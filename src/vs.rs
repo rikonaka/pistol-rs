@@ -31,7 +31,7 @@ pub mod vscan;
 pub struct PortService {
     pub addr: IpAddr,
     pub port: u16,
-    pub origin: Option<String>,
+    pub original: Option<String>,
     pub matchs: Vec<MatchX>,
     pub time_cost: Duration,
 }
@@ -89,7 +89,7 @@ impl fmt::Display for PistolVsScans {
                 if services_str.trim().len() == 0 {
                     services_str = String::from("unknown|closed");
                 }
-                let addr_str = match service.origin {
+                let addr_str = match service.original {
                     Some(o) => format!("{}({})", service.addr, o),
                     None => format!("{}", service.addr),
                 };
@@ -156,7 +156,7 @@ pub fn vs_scan(
     for t in targets {
         let dst_addr = t.dst_addr;
         for &dst_port in &t.dst_ports {
-            let origin = t.origin.clone();
+            let original = t.original.clone();
             let tx = tx.clone();
             let service_probes = service_probes.clone();
 
@@ -177,7 +177,7 @@ pub fn vs_scan(
                     service_probes,
                     timeout,
                 );
-                if let Err(e) = tx.send((dst_addr, dst_port, origin, probe_ret, start_time)) {
+                if let Err(e) = tx.send((dst_addr, dst_port, original, probe_ret, start_time)) {
                     error!("failed to send to tx on func vs_scan: {}", e);
                 }
             });
@@ -187,13 +187,13 @@ pub fn vs_scan(
 
     let rx = rx.into_iter().take(recv_size);
     let mut port_services = Vec::new();
-    for (addr, port, origin, probe_ret, start_time) in rx {
+    for (addr, port, original, probe_ret, start_time) in rx {
         match probe_ret {
             Ok(matchs) => {
                 let port_service = PortService {
                     addr,
                     port,
-                    origin,
+                    original,
                     matchs,
                     time_cost: start_time.elapsed(),
                 };

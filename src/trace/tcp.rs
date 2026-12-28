@@ -150,7 +150,7 @@ pub(crate) fn build_syn_trace_packet(
     let spp = SendPacketParam {
         dst_mac,
         src_mac,
-        eth_type: EtherTypes::Ipv4,
+        ethernet_type: EtherTypes::Ipv4,
         l3_payload: ip_buff,
         if_name,
         retransmit: 1,

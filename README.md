@@ -2,7 +2,7 @@
 
 The library must be run as root (Linux, *BSD), the `stable` version of rust is recommended.
 
-**For large-scale port scanning, it is recommended to use `Linux` as the underlying operating system.**
+**For large-scale port scanning, it is recommended to use `Linux` running on x86 architecture as the underlying operating system.**
 
 Every codes was written and checked by humans. I use AI, but I do not trust AI.
 

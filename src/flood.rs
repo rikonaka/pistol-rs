@@ -154,7 +154,7 @@ fn ipv4_flood_thread(
     let spp = SendPacketParam {
         dst_mac,
         src_mac,
-        eth_type: EtherTypes::Ipv4,
+        ethernet_type: EtherTypes::Ipv4,
         l3_payload: buff.clone(),
         if_name: if_name,
         retransmit,
@@ -193,7 +193,7 @@ fn ipv6_flood_thread(
     let spp = SendPacketParam {
         dst_mac,
         src_mac,
-        eth_type: EtherTypes::Ipv6,
+        ethernet_type: EtherTypes::Ipv6,
         l3_payload: buff.clone(),
         if_name: if_name,
         retransmit,

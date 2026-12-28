@@ -463,7 +463,7 @@ struct L3Sender {
 struct SendPacketParam {
     dst_mac: MacAddr,
     src_mac: MacAddr,
-    eth_type: EtherType,
+    ethernet_type: EtherType,
     l3_payload: Arc<[u8]>,
     if_name: String,
     retransmit: usize,
@@ -625,6 +625,7 @@ impl PistolStream {
                     }
 
                     if pa.len() > 0 {
+                        // debug!("sending recved packet from {}", iname);
                         if let Err(e) = sender.send(pa) {
                             // timeout will drop sender
                             error!("send packet to {} error: {}", iname, e);
@@ -787,7 +788,7 @@ impl PistolStream {
         Ok(())
     }
     fn recv_packet(&mut self, timeout: Duration) -> Result<Vec<Arc<[u8]>>, PistolError> {
-        let mut matched_packets = Vec::new();
+        let mut recved_packets = Vec::new();
         if let Some(receiver) = &self.l2_receiver {
             let start = Instant::now();
             loop {
@@ -798,7 +799,7 @@ impl PistolStream {
                     if !receiver.is_empty() {
                         match receiver.recv() {
                             Ok(packet) => {
-                                matched_packets.extend_from_slice(&packet);
+                                recved_packets.extend_from_slice(&packet);
                             }
                             Err(_e) => break,
                         }
@@ -808,7 +809,7 @@ impl PistolStream {
                 }
             }
         }
-        Ok(matched_packets)
+        Ok(recved_packets)
     }
     #[cfg(target_os = "linux")]
     fn send_packet_fast(&mut self, input: SendPacketParam) -> Result<(), PistolError> {
@@ -837,7 +838,7 @@ impl PistolStream {
         let l3_payload = input.l3_payload;
         let dst_mac = input.dst_mac;
         let src_mac = input.src_mac;
-        let eth_type = input.eth_type;
+        let ethernet_type = input.ethernet_type;
         let if_name = input.if_name;
         let retransmit = input.retransmit;
 
@@ -854,10 +855,11 @@ impl PistolStream {
         };
         ethernet_packet.set_destination(dst_mac);
         ethernet_packet.set_source(src_mac);
-        ethernet_packet.set_ethertype(eth_type);
+        ethernet_packet.set_ethertype(ethernet_type);
         ethernet_packet.set_payload(&l3_payload);
 
         if dst_mac == src_mac {
+            // debug!("loopback send {}", ethernet_type);
             // loopback address
             match self.l3_senders.get_mut(&if_name) {
                 Some(l3s) => {
@@ -870,12 +872,12 @@ impl PistolStream {
                             "dm: {}, sm: {}, et: {}, l: {}",
                             dst_mac,
                             src_mac,
-                            eth_type.to_string().to_lowercase(),
+                            ethernet_type.to_string().to_lowercase(),
                             l3_payload.len()
                         );
                         // debug!("send loopback packet through {}: {}", if_name, m);
                         let mut l3_payload = l3_payload.to_vec();
-                        match eth_type {
+                        match ethernet_type {
                             EtherTypes::Ipv4 => {
                                 let mut packet = MutableIpv4Packet::new(&mut l3_payload).ok_or(
                                     PistolError::BuildPacketError {
@@ -911,7 +913,7 @@ impl PistolStream {
                             _ => {
                                 error!(
                                     "unsupported ether_type for loopback packet: {}, drop it",
-                                    eth_type
+                                    ethernet_type
                                 );
                             }
                         }
@@ -934,14 +936,14 @@ impl PistolStream {
             };
             ethernet_packet.set_destination(dst_mac);
             ethernet_packet.set_source(src_mac);
-            ethernet_packet.set_ethertype(eth_type);
+            ethernet_packet.set_ethertype(ethernet_type);
             ethernet_packet.set_payload(&l3_payload);
 
             let debug_msg = format!(
                 "dm: {}, sm: {}, et: {}, l: {}",
                 dst_mac,
                 src_mac,
-                eth_type.to_string().to_lowercase(),
+                ethernet_type.to_string().to_lowercase(),
                 l3_payload.len()
             );
 
@@ -1007,7 +1009,7 @@ impl PistolStream {
         let l3_payload = input.l3_payload;
         let dst_mac = input.dst_mac;
         let src_mac = input.src_mac;
-        let eth_type = input.eth_type;
+        let eth_type = input.ethernet_type;
         let if_name = input.if_name;
         let retransmit = input.retransmit;
 
@@ -2201,7 +2203,7 @@ impl Pistol {
         self.init_logger();
         let (ping_target, dur) = PingTargetWithNetInfo::infer_xxp_single(
             dst_addr,
-            vec![dst_port],
+            dst_port,
             src_addr,
             src_port,
             self.timeout,
@@ -2253,7 +2255,7 @@ impl Pistol {
         self.init_logger();
         let (ping_target, dur) = PingTargetWithNetInfo::infer_xxp_single(
             dst_addr,
-            vec![dst_port],
+            dst_port,
             src_addr,
             src_port,
             self.timeout,
@@ -2305,7 +2307,7 @@ impl Pistol {
         self.init_logger();
         let (ping_target, dur) = PingTargetWithNetInfo::infer_xxp_single(
             dst_addr,
-            vec![dst_port],
+            dst_port,
             src_addr,
             src_port,
             self.timeout,
@@ -2765,7 +2767,7 @@ pub fn dns_query(hostname: &str) -> Result<Vec<IpAddr>, PistolError> {
 pub struct MacScanTarget {
     pub dst_addr: IpAddr,
     pub src_addr: Option<IpAddr>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
 }
 
 impl MacScanTarget {
@@ -2773,7 +2775,7 @@ impl MacScanTarget {
         Self {
             dst_addr,
             src_addr,
-            origin: None,
+            original: None,
         }
     }
     pub fn from_subnet(
@@ -2791,7 +2793,7 @@ impl MacScanTarget {
                 let target = Self {
                     dst_addr: ip.into(),
                     src_addr,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -2813,7 +2815,7 @@ impl MacScanTarget {
                 let target = Self {
                     dst_addr: ip.into(),
                     src_addr,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -2832,7 +2834,7 @@ impl MacScanTarget {
                 let target = Self {
                     dst_addr: ip,
                     src_addr,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -2851,7 +2853,7 @@ impl MacScanTarget {
                 let target = Self {
                     dst_addr: ip,
                     src_addr,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -2866,7 +2868,7 @@ pub struct PortScanTarget {
     pub dst_ports: Vec<u16>,
     pub src_addr: Option<IpAddr>,
     pub src_port: Option<u16>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
 }
 
 impl PortScanTarget {
@@ -2881,7 +2883,7 @@ impl PortScanTarget {
             dst_ports,
             src_addr,
             src_port,
-            origin: None,
+            original: None,
         }
     }
     /// Only supported the IPv4 target (by default, network address and broadcast address addresses are ignored).
@@ -2904,7 +2906,7 @@ impl PortScanTarget {
                     dst_ports: dst_ports.clone(),
                     src_addr,
                     src_port,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -2931,7 +2933,7 @@ impl PortScanTarget {
                     dst_ports: dst_ports.clone(),
                     src_addr,
                     src_port,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -2955,7 +2957,7 @@ impl PortScanTarget {
                     dst_ports: dst_ports.clone(),
                     src_addr,
                     src_port,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -2979,7 +2981,7 @@ impl PortScanTarget {
                     dst_ports: dst_ports.clone(),
                     src_addr,
                     src_port,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3051,7 +3053,7 @@ impl PortScanTargetWithNetInfo {
 pub struct IcmpPingTarget {
     pub dst_addr: IpAddr,
     pub src_addr: Option<IpAddr>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
 }
 
 impl IcmpPingTarget {
@@ -3059,7 +3061,7 @@ impl IcmpPingTarget {
         Self {
             dst_addr,
             src_addr,
-            origin: None,
+            original: None,
         }
     }
     /// Only supported the IPv4 target (by default, network address and broadcast address addresses are ignored).
@@ -3078,7 +3080,7 @@ impl IcmpPingTarget {
                 let target = Self {
                     dst_addr: ip.into(),
                     src_addr,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3101,7 +3103,7 @@ impl IcmpPingTarget {
                 let target = Self {
                     dst_addr: ip.into(),
                     src_addr,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3121,7 +3123,7 @@ impl IcmpPingTarget {
                 let target = Self {
                     dst_addr: ip,
                     src_addr,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3141,7 +3143,7 @@ impl IcmpPingTarget {
                 let target = Self {
                     dst_addr: ip,
                     src_addr,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3154,31 +3156,31 @@ impl IcmpPingTarget {
 #[derive(Debug, Clone)]
 pub struct XxpPingTarget {
     pub dst_addr: IpAddr,
-    pub dst_ports: Vec<u16>,
+    pub dst_port: u16,
     pub src_addr: Option<IpAddr>,
     pub src_port: Option<u16>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
 }
 
 impl XxpPingTarget {
     pub fn new(
         dst_addr: IpAddr,
-        dst_ports: Vec<u16>,
+        dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
     ) -> Self {
         Self {
             dst_addr,
-            dst_ports,
+            dst_port,
             src_addr,
             src_port,
-            origin: None,
+            original: None,
         }
     }
     /// Only supported the IPv4 target (by default, network address and broadcast address addresses are ignored).
     pub fn from_subnet(
         dst_subnet: &str,
-        dst_ports: Vec<u16>,
+        dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
     ) -> Result<Vec<Self>, PistolError> {
@@ -3187,10 +3189,10 @@ impl XxpPingTarget {
         for ip in ip_pool {
             let target = Self {
                 dst_addr: IpAddr::V4(ip),
-                dst_ports: dst_ports.clone(),
+                dst_port: dst_port,
                 src_addr,
                 src_port,
-                origin: Some(dst_subnet.to_string()),
+                original: Some(dst_subnet.to_string()),
             };
             targets.push(target);
         }
@@ -3199,7 +3201,7 @@ impl XxpPingTarget {
     /// Only supported the IPv6 target (by default, network address and broadcast address addresses are ignored).
     pub fn from_subnet6(
         dst_subnet: &str,
-        dst_ports: Vec<u16>,
+        dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
     ) -> Result<Vec<Self>, PistolError> {
@@ -3208,10 +3210,10 @@ impl XxpPingTarget {
         for ip in ip_pool {
             let target = Self {
                 dst_addr: IpAddr::V6(ip),
-                dst_ports: dst_ports.clone(),
+                dst_port,
                 src_addr,
                 src_port,
-                origin: Some(dst_subnet.to_string()),
+                original: Some(dst_subnet.to_string()),
             };
             targets.push(target);
         }
@@ -3220,7 +3222,7 @@ impl XxpPingTarget {
     /// If possible, convert the domain name to an IPv4 address, otherwise return an error (returns all IPv4 addresses).
     pub fn from_domain(
         dst_domain: &str,
-        dst_ports: Vec<u16>,
+        dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
     ) -> Result<Vec<Self>, PistolError> {
@@ -3231,10 +3233,10 @@ impl XxpPingTarget {
             if ip.is_ipv4() {
                 let target = Self {
                     dst_addr: ip,
-                    dst_ports: dst_ports.clone(),
+                    dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3244,7 +3246,7 @@ impl XxpPingTarget {
     /// If possible, convert the domain name to an IPv6 address, otherwise return an error
     pub fn from_domain6(
         dst_domain: &str,
-        dst_ports: Vec<u16>,
+        dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
     ) -> Result<Vec<Self>, PistolError> {
@@ -3255,10 +3257,10 @@ impl XxpPingTarget {
             if ip.is_ipv6() {
                 let target = Self {
                     dst_addr: ip,
-                    dst_ports: dst_ports.clone(),
+                    dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3271,7 +3273,7 @@ impl XxpPingTarget {
 pub(crate) struct PingTargetWithNetInfo {
     pub net_info: NetInfo,
     /// For ICMP ping, the destination port is not used, so it is set to None. For TCP ping, it is used if specified.
-    pub dst_ports: Vec<u16>,
+    pub dst_port: u16,
     /// For ICMP ping, the source port is not used, so it is set to None. For TCP ping, it is used if specified.
     pub src_port: Option<u16>,
 }
@@ -3297,7 +3299,7 @@ impl PingTargetWithNetInfo {
             if let Some(n) = nis.get(&t.dst_addr) {
                 let p = Self {
                     net_info: n.clone(),
-                    dst_ports: vec![],
+                    dst_port: 0,
                     src_port: None,
                 };
                 values.push(p);
@@ -3326,7 +3328,7 @@ impl PingTargetWithNetInfo {
             if let Some(n) = nis.get(&t.dst_addr) {
                 let p = Self {
                     net_info: n.clone(),
-                    dst_ports: t.dst_ports.clone(),
+                    dst_port: t.dst_port,
                     src_port: t.src_port,
                 };
                 values.push(p);
@@ -3344,7 +3346,7 @@ impl PingTargetWithNetInfo {
         if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
-                dst_ports: vec![],
+                dst_port: 0,
                 src_port: None,
             };
             let cost = start.elapsed();
@@ -3355,7 +3357,7 @@ impl PingTargetWithNetInfo {
     }
     fn infer_xxp_single(
         dst_addr: IpAddr,
-        dst_ports: Vec<u16>,
+        dst_port: u16,
         src_addr: Option<IpAddr>,
         src_port: Option<u16>,
         timeout: Duration,
@@ -3364,7 +3366,7 @@ impl PingTargetWithNetInfo {
         if let Some(net_info) = infer_net_info(dst_addr, src_addr, timeout)? {
             let p = Self {
                 net_info,
-                dst_ports,
+                dst_port,
                 src_port,
             };
             let cost = start.elapsed();
@@ -3381,7 +3383,7 @@ pub struct XxpTraceTarget {
     pub dst_port: Option<u16>,
     pub src_addr: Option<IpAddr>,
     pub src_port: Option<u16>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
 }
 
 impl XxpTraceTarget {
@@ -3396,7 +3398,7 @@ impl XxpTraceTarget {
             dst_port,
             src_addr,
             src_port,
-            origin: None,
+            original: None,
         }
     }
     pub fn from_subnet(
@@ -3418,7 +3420,7 @@ impl XxpTraceTarget {
                     dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3444,7 +3446,7 @@ impl XxpTraceTarget {
                     dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3467,7 +3469,7 @@ impl XxpTraceTarget {
                     dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3490,7 +3492,7 @@ impl XxpTraceTarget {
                     dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3503,7 +3505,7 @@ impl XxpTraceTarget {
 pub struct IcmpTraceTarget {
     pub dst_addr: IpAddr,
     pub src_addr: Option<IpAddr>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
 }
 
 impl IcmpTraceTarget {
@@ -3511,7 +3513,7 @@ impl IcmpTraceTarget {
         Self {
             dst_addr,
             src_addr,
-            origin: None,
+            original: None,
         }
     }
     pub fn from_subnet(
@@ -3529,7 +3531,7 @@ impl IcmpTraceTarget {
                 let target = Self {
                     dst_addr: ip.into(),
                     src_addr,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3551,7 +3553,7 @@ impl IcmpTraceTarget {
                 let target = Self {
                     dst_addr: ip.into(),
                     src_addr,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3570,7 +3572,7 @@ impl IcmpTraceTarget {
                 let target = Self {
                     dst_addr: ip,
                     src_addr,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3589,7 +3591,7 @@ impl IcmpTraceTarget {
                 let target = Self {
                     dst_addr: ip,
                     src_addr,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3652,7 +3654,7 @@ pub struct XxpFloodTarget {
     pub dst_port: Option<u16>,
     pub src_addr: Option<IpAddr>,
     pub src_port: Option<u16>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
 }
 
 impl XxpFloodTarget {
@@ -3667,7 +3669,7 @@ impl XxpFloodTarget {
             dst_port,
             src_addr,
             src_port,
-            origin: None,
+            original: None,
         }
     }
     pub fn from_subnet(
@@ -3689,7 +3691,7 @@ impl XxpFloodTarget {
                     dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3715,7 +3717,7 @@ impl XxpFloodTarget {
                     dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3738,7 +3740,7 @@ impl XxpFloodTarget {
                     dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3761,7 +3763,7 @@ impl XxpFloodTarget {
                     dst_port,
                     src_addr,
                     src_port,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3774,7 +3776,7 @@ impl XxpFloodTarget {
 pub struct IcmpFloodTarget {
     pub dst_addr: IpAddr,
     pub src_addr: Option<IpAddr>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
 }
 
 impl IcmpFloodTarget {
@@ -3782,7 +3784,7 @@ impl IcmpFloodTarget {
         Self {
             dst_addr,
             src_addr,
-            origin: None,
+            original: None,
         }
     }
     pub fn from_subnet(
@@ -3800,7 +3802,7 @@ impl IcmpFloodTarget {
                 let target = Self {
                     dst_addr: ip.into(),
                     src_addr,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3822,7 +3824,7 @@ impl IcmpFloodTarget {
                 let target = Self {
                     dst_addr: ip.into(),
                     src_addr,
-                    origin: Some(dst_subnet.to_string()),
+                    original: Some(dst_subnet.to_string()),
                 };
                 targets.push(target);
             }
@@ -3841,7 +3843,7 @@ impl IcmpFloodTarget {
                 let target = Self {
                     dst_addr: ip,
                     src_addr,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -3860,7 +3862,7 @@ impl IcmpFloodTarget {
                 let target = Self {
                     dst_addr: ip,
                     src_addr,
-                    origin: Some(dst_domain.to_string()),
+                    original: Some(dst_domain.to_string()),
                 };
                 ret.push(target);
             }
@@ -4066,7 +4068,7 @@ impl OsDetectTargetWithNetInfo {
 pub struct VersionScanTarget {
     pub dst_addr: IpAddr,
     pub dst_ports: Vec<u16>,
-    pub origin: Option<String>,
+    pub original: Option<String>,
     pub only_null_probe: bool,
     pub only_tcp_recommended: bool,
     pub only_udp_recommended: bool,
@@ -4083,7 +4085,7 @@ impl VersionScanTarget {
         Self {
             dst_addr,
             dst_ports,
-            origin: None,
+            original: None,
             only_null_probe,
             only_tcp_recommended,
             only_udp_recommended,
@@ -4264,47 +4266,6 @@ mod tests {
         )];
         let ret = pistol.tcp_syn_scan(&targets).unwrap();
         println!("{}", ret);
-    }
-    #[test]
-    fn test_tcp_syn_scan_loopback() {
-        let mut pistol = Pistol::new();
-        pistol.set_max_retries(2);
-        pistol.set_timeout(1.5);
-        pistol.set_send_rate(SendRate::Fast);
-        // pistol.set_log_level("debug");
-
-        let src_ipv4 = None;
-        let src_port = None;
-        let targets = vec![PortScanTarget::new(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 5, 3)),
-            vec![22, 80, 443],
-            src_ipv4,
-            src_port,
-        )];
-        let ret = pistol.tcp_syn_scan(&targets).unwrap();
-        println!("{}", ret);
-    }
-    #[test]
-    fn test_tcp_syn_scan_many_ports() {
-        let mut pistol = Pistol::new();
-        pistol.set_max_retries(2);
-        pistol.set_timeout(1.0);
-        // pistol.set_send_rate(SendRate::Fast);
-        pistol.set_send_rate(SendRate::Custom(10240));
-        pistol.set_log_level("debug");
-
-        let src_ipv4 = None;
-        let src_port = None;
-        let dst_ports: Vec<u16> = (1..10240).collect();
-        // let dst_ports: Vec<u16> = vec![22];
-        let targets = vec![PortScanTarget::new(
-            IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131)),
-            dst_ports,
-            src_ipv4,
-            src_port,
-        )];
-        let ret = pistol.tcp_syn_scan(&targets).unwrap();
-        println!("{}", ret.as_str(true));
     }
     #[test]
     fn test_tcp_connect_scan() {
@@ -4735,5 +4696,65 @@ OS:0accc0000%ST=1.0802%RT=1.0814)EXTRA(FL=12345)
         pistol
             .tcp_send_test(dst_addr, src_addr, src_port, send_count, use_netring)
             .unwrap();
+    }
+    #[test]
+    fn test_tcp_syn_scan_loopback() {
+        let mut pistol = Pistol::new();
+        pistol.set_max_retries(2);
+        pistol.set_timeout(1.5);
+        pistol.set_send_rate(SendRate::Fast);
+        pistol.set_log_level("debug");
+
+        let src_ipv4 = None;
+        let src_port = None;
+        let targets = vec![PortScanTarget::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 5, 3)),
+            vec![22, 80, 443],
+            src_ipv4,
+            src_port,
+        )];
+        let ret = pistol.tcp_syn_scan(&targets).unwrap();
+        println!("{}", ret);
+    }
+    #[test]
+    fn test_tcp_syn_scan_many_ports() {
+        let mut pistol = Pistol::new();
+        pistol.set_max_retries(2);
+        pistol.set_timeout(1.0);
+        // pistol.set_send_rate(SendRate::Fast);
+        pistol.set_send_rate(SendRate::Custom(10240));
+        pistol.set_log_level("debug");
+
+        let src_ipv4 = None;
+        let src_port = None;
+        let dst_ports: Vec<u16> = (1..10240).collect();
+        // let dst_ports: Vec<u16> = vec![22];
+        let targets = vec![PortScanTarget::new(
+            IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131)),
+            dst_ports,
+            src_ipv4,
+            src_port,
+        )];
+        let ret = pistol.tcp_syn_scan(&targets).unwrap();
+        println!("{}", ret.as_str(true));
+    }
+    #[test]
+    fn test_tcp_syn_ping_many_host() {
+        let mut pistol = Pistol::new();
+        pistol.set_max_retries(2);
+        pistol.set_timeout(1.0);
+        // pistol.set_send_rate(SendRate::Fast);
+        pistol.set_send_rate(SendRate::Custom(10240));
+        pistol.set_log_level("debug");
+
+        let targets = XxpPingTarget::from_subnet("192.168.5.0/24", 22, None, None).unwrap();
+        // let targets = vec![XxpPingTarget::new(
+        //     IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131)),
+        //     22,
+        //     None,
+        //     None,
+        // )];
+        let ret = pistol.tcp_syn_ping(&targets).unwrap();
+        println!("{}", ret.as_str(true));
     }
 }

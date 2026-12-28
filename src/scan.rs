@@ -222,7 +222,7 @@ pub(crate) fn arp_scan_raw(
         dst_mac,
         src_mac,
         l3_payload: arp_buff.clone(),
-        eth_type: EtherTypes::Arp,
+        ethernet_type: EtherTypes::Arp,
         if_name: if_name,
         retransmit: 1,
     };
@@ -299,7 +299,7 @@ fn get_arp_scan_buff(
         dst_mac,
         src_mac,
         l3_payload: arp_buff.clone(),
-        eth_type: EtherTypes::Arp,
+        ethernet_type: EtherTypes::Arp,
         if_name: if_name.clone(),
         retransmit: 1,
     };
@@ -367,7 +367,7 @@ pub(crate) fn ndp_ns_scan_raw(
         dst_mac,
         src_mac,
         l3_payload: ndp_ns_buff.clone(),
-        eth_type: EtherTypes::Ipv6,
+        ethernet_type: EtherTypes::Ipv6,
         if_name: if_name.clone(),
         retransmit: 1,
     };
@@ -442,7 +442,7 @@ pub(crate) fn get_ndp_ns_scan_buff(
         dst_mac,
         src_mac,
         l3_payload: ndp_ns_buff.clone(),
-        eth_type: EtherTypes::Ipv6,
+        ethernet_type: EtherTypes::Ipv6,
         if_name: if_name.clone(),
         retransmit: 1,
     };
@@ -493,7 +493,7 @@ pub(crate) fn ndp_ra_scan_raw(
         dst_mac,
         src_mac,
         l3_payload: ndp_ra_buff.clone(),
-        eth_type: EtherTypes::Ipv6,
+        ethernet_type: EtherTypes::Ipv6,
         if_name: if_name.clone(),
         retransmit: 1,
     };
@@ -788,7 +788,7 @@ pub(crate) fn mac_scan(
 
 /// Remove connect and idle scan from here.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum ScanMethod {
+pub enum ScanMethod {
     Syn,
     Fin,
     Ack,
@@ -798,6 +798,25 @@ pub(crate) enum ScanMethod {
     Maimon,
     Udp,
     Test,
+    Connect,
+}
+
+impl fmt::Display for ScanMethod {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let s = match self {
+            ScanMethod::Syn => "TCP SYN",
+            ScanMethod::Fin => "TCP FIN",
+            ScanMethod::Ack => "TCP ACK",
+            ScanMethod::Null => "TCP NULL",
+            ScanMethod::Xmas => "TCP XMAS",
+            ScanMethod::Window => "TCP WINDOW",
+            ScanMethod::Maimon => "TCP MAIMON",
+            ScanMethod::Udp => "UDP",
+            ScanMethod::Test => "TEST",
+            ScanMethod::Connect => "TCP CONNECT",
+        };
+        write!(f, "{}", s)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -834,7 +853,7 @@ impl fmt::Display for PortStatus {
 #[derive(Debug, Clone, Copy)]
 pub struct PortReport {
     pub addr: IpAddr,
-    pub origin_addr: IpAddr,
+    pub original_addr: IpAddr,
     pub port: u16,
     pub status: PortStatus,
     pub cached: bool,
@@ -858,13 +877,16 @@ pub struct PortScans {
     pub start_time: DateTime<Local>,
     pub finish_time: DateTime<Local>,
     pub max_retries: usize,
+    pub method: ScanMethod,
 }
 
 impl PortScans {
-    pub fn as_str(&self, hide_closed: bool) -> String {
+    pub fn as_str(&self, ignore_filtered: bool) -> String {
         let mut table = Table::new();
         table.add_row(Row::new(vec![
-            Cell::new("Port Scans").style_spec("c").with_hspan(5),
+            Cell::new(&format!("Port Scans ({})", self.method))
+                .style_spec("c")
+                .with_hspan(5),
         ]));
 
         table.add_row(row![c -> "id", c -> "addr", c -> "port", c-> "status", c -> "retries"]);
@@ -872,9 +894,17 @@ impl PortScans {
         // sorted the resutls
         let mut btm_addr: BTreeMap<IpAddr, BTreeMap<u16, PortReport>> = BTreeMap::new();
         for report in &self.port_reports {
-            if report.status == PortStatus::Closed && hide_closed {
-                continue;
+            match report.status {
+                PortStatus::Filtered
+                | PortStatus::ClosedOrFiltered
+                | PortStatus::OpenOrFiltered => {
+                    if ignore_filtered {
+                        continue;
+                    }
+                }
+                _ => (),
             }
+
             if let Some(btm_port) = btm_addr.get_mut(&report.addr) {
                 btm_port.insert(report.port, report.clone());
             } else {
@@ -892,7 +922,7 @@ impl PortScans {
                     PortStatus::Open => open_ports_num += 1,
                     _ => (),
                 }
-                let addr_str = format!("{}", report.origin_addr);
+                let addr_str = format!("{}", report.original_addr);
                 let status_str = format!("{}", report.status);
                 let retries_str = format!("{}", report.retries);
                 table.add_row(
@@ -923,13 +953,14 @@ impl PortScans {
 }
 
 impl fmt::Display for PortScans {
+    /// Only ports with statuses of "Open" or "OpenOrFilter" will be displayed.
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.as_str(false))
+        write!(f, "{}", self.as_str(true))
     }
 }
 
 impl PortScans {
-    pub(crate) fn new(max_retries: usize) -> Self {
+    pub(crate) fn new(max_retries: usize, method: ScanMethod) -> Self {
         let now = Local::now();
         Self {
             layer2_cost: Duration::ZERO,
@@ -937,6 +968,7 @@ impl PortScans {
             start_time: now,
             finish_time: now,
             max_retries,
+            method,
         }
     }
     pub(crate) fn finish(&mut self, port_reports: Vec<PortReport>) {
@@ -967,6 +999,7 @@ fn build_scan_buff(
         ScanMethod::Maimon => tcp::build_maimon_scan_packet(dst_ipv4, dst_port, src_ipv4, src_port),
         ScanMethod::Udp => udp::build_udp_scan_packet(dst_ipv4, dst_port, src_ipv4, src_port),
         ScanMethod::Test => tcp::build_test_packet(dst_ipv4, dst_port, src_ipv4, src_port),
+        ScanMethod::Connect => panic!("tcp connect scan is not allow here"),
     };
 
     let (buff, filters) = ret?;
@@ -974,7 +1007,7 @@ fn build_scan_buff(
         dst_mac,
         src_mac,
         l3_payload: buff.clone(),
-        eth_type: EtherTypes::Ipv4,
+        ethernet_type: EtherTypes::Ipv4,
         if_name,
         retransmit: 1,
     };
@@ -1004,6 +1037,7 @@ fn build_scan_buff6(
         }
         ScanMethod::Udp => udp6::send_udp_scan_packet(dst_ipv6, dst_port, src_ipv6, src_port),
         ScanMethod::Test => tcp6::build_syn_scan_packet(dst_ipv6, dst_port, src_ipv6, src_port),
+        ScanMethod::Connect => panic!("tcp connect scan is not allow here"),
     };
 
     let (buff, filters) = ret?;
@@ -1011,7 +1045,7 @@ fn build_scan_buff6(
         dst_mac,
         src_mac,
         l3_payload: buff.clone(),
-        eth_type: EtherTypes::Ipv6,
+        ethernet_type: EtherTypes::Ipv6,
         if_name: if_name.to_string(),
         retransmit: 1,
     };
@@ -1031,6 +1065,7 @@ fn parse_response(eth_response: &[u8], method: ScanMethod) -> Result<PortStatus,
             ScanMethod::Maimon => tcp::parse_maimon_scan_response(eth_response),
             ScanMethod::Udp => udp::parse_udp_scan_response(eth_response),
             ScanMethod::Test => tcp::parse_syn_scan_response(eth_response),
+            ScanMethod::Connect => panic!("tcp connect scan is not allow here"),
         }
     };
     let parse_ipv6 = || -> Result<PortStatus, PistolError> {
@@ -1044,6 +1079,7 @@ fn parse_response(eth_response: &[u8], method: ScanMethod) -> Result<PortStatus,
             ScanMethod::Maimon => tcp6::parse_maimon_scan_response(eth_response),
             ScanMethod::Udp => udp6::parse_udp_scan_response(eth_response),
             ScanMethod::Test => tcp6::parse_syn_scan_response(eth_response),
+            ScanMethod::Connect => panic!("tcp connect scan is not allow here"),
         }
     };
     match EthernetPacket::new(eth_response) {
@@ -1062,6 +1098,7 @@ fn parse_response(eth_response: &[u8], method: ScanMethod) -> Result<PortStatus,
     }
 }
 
+#[derive(Debug, Clone)]
 struct PortScanState {
     retries: usize,
     recved: bool,
@@ -1088,7 +1125,7 @@ fn scan(
     #[cfg(not(target_os = "linux"))]
     stream.init(filter, if_name)?;
 
-    let mut port_scans = PortScans::new(max_retries);
+    let mut port_scans = PortScans::new(max_retries, method);
     let mut reports = Vec::new();
 
     let mut loop_states = LoopStates::default();
@@ -1106,7 +1143,7 @@ fn scan(
                     src_port: st.src_port,
                     cached,
                 };
-                loop_states.insert_ip_port(nt.origin_dst_addr, dst_port, state);
+                loop_states.insert_ip_port(nt.inferred_dst_addr, dst_port, state);
             }
         }
     }
@@ -1234,6 +1271,7 @@ fn scan(
             // so we perform l4 hashing here
             // let l3_hash = l3_hash(r);
             let l4_tcp_udp_hash = l4_tcp_udp_hash(r, true);
+            // debug!("l4_tcp_udp_hash: {}", l4_tcp_udp_hash);
             let l4_icmp_hash = l4_icmp_hash(r);
             let l4_icmpv6_hash = l4_icmpv6_hash(r);
             let l4_hashs = vec![l4_tcp_udp_hash, l4_icmp_hash, l4_icmpv6_hash];
@@ -1277,6 +1315,8 @@ fn scan(
                                         loop_states.get_ip_port_mut(addr, port)
                                     };
 
+                                    println!("{:?}", state);
+
                                     if let Some(state) = state {
                                         matched_count += 1;
 
@@ -1284,14 +1324,14 @@ fn scan(
                                         let net_info = &state.net_info;
                                         let retries = state.retries;
                                         let addr = net_info.inferred_dst_addr;
-                                        let origin_addr = net_info.origin_dst_addr;
+                                        let original_addr = net_info.original_dst_addr;
                                         let port = state.dst_port;
                                         let cached = state.cached;
 
                                         let port_status = parse_response(r, method)?;
                                         let report = PortReport {
                                             addr,
-                                            origin_addr,
+                                            original_addr,
                                             port,
                                             status: port_status,
                                             cached,
@@ -1652,14 +1692,14 @@ pub(crate) fn tcp_connect_scan(
     max_retries: usize,
     _send_rate: SendRate,
 ) -> Result<PortScans, PistolError> {
-    let mut port_scans = PortScans::new(max_retries);
+    let mut port_scans = PortScans::new(max_retries, ScanMethod::Connect);
     let reports = Arc::new(Mutex::new(Vec::new()));
     let mut handles = Vec::new();
     for st in &scan_targets {
         let ni = &st.net_info;
-        let dst_addr = ni.origin_dst_addr;
+        let dst_addr = ni.original_dst_addr;
         let dst_ports = st.dst_ports.clone();
-        let addr_origin = ni.origin_dst_addr;
+        let addr_origin = ni.original_dst_addr;
         let cached = false;
         for dst_port in dst_ports {
             let reports = reports.clone();
@@ -1671,7 +1711,7 @@ pub(crate) fn tcp_connect_scan(
                             if port_status == PortStatus::Open || retries == max_retries - 1 {
                                 let report = PortReport {
                                     addr: dst_addr,
-                                    origin_addr: addr_origin,
+                                    original_addr: addr_origin,
                                     port: dst_port,
                                     status: port_status,
                                     cached,
@@ -1689,7 +1729,7 @@ pub(crate) fn tcp_connect_scan(
                                 let port_status = PortStatus::Error;
                                 let report = PortReport {
                                     addr: dst_addr,
-                                    origin_addr: addr_origin,
+                                    original_addr: addr_origin,
                                     port: dst_port,
                                     status: port_status,
                                     cached,

@@ -21,6 +21,7 @@ use std::net::IpAddr;
 use std::net::Ipv4Addr;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
+use tracing::debug;
 
 use crate::SECRETS;
 
@@ -513,6 +514,9 @@ pub(crate) fn l4_tcp_udp_hash(ethernet_packet: &[u8], ignore_flag: bool) -> u64 
                     let tcp_packet = &ip_packet[IPV4_HEADER_SIZE..];
                     // 0, 1 -> src port
                     // 2, 3 -> dst port
+                    // let src_port = u16::from_be_bytes([tcp_packet[0], tcp_packet[1]]);
+                    // let dst_port = u16::from_be_bytes([tcp_packet[2], tcp_packet[3]]);
+                    // debug!("sp {}, dp {}", src_port, dst_port);
                     out[0..4].copy_from_slice(&tcp_packet[0..4]);
                     if !ignore_flag {
                         // flag
@@ -544,7 +548,9 @@ pub(crate) fn l4_tcp_udp_hash(ethernet_packet: &[u8], ignore_flag: bool) -> u64 
         }
         _ => (),
     }
-    rapidhash_v3_seeded(&out, &SECRETS)
+    let x = rapidhash_v3_seeded(&out, &SECRETS);
+    // debug!("packet out: {:?} [{}]", &out, x);
+    x
 }
 
 impl Layer4FilterTcpUdp {
@@ -564,6 +570,7 @@ impl Layer4FilterTcpUdp {
         }
     }
     pub(crate) fn gen_l4_hash(&self) -> u64 {
+        // debug!("gen -> sp {:?}, dp {:?}", self.src_port, self.dst_port);
         let mut out = [0u8; 5];
         match self.src_port {
             Some(s) => out[0..2].copy_from_slice(&s.to_be_bytes()),
@@ -577,7 +584,9 @@ impl Layer4FilterTcpUdp {
             Some(f) => out[4] = f,
             None => (),
         }
-        rapidhash_v3_seeded(&out, &SECRETS)
+        let x = rapidhash_v3_seeded(&out, &SECRETS);
+        // debug!("gen out: {:?} [{}]", &out, x);
+        x
     }
     pub(crate) fn get_ip_and_port(&self) -> Option<(IpAddr, u16)> {
         if let Some(layer3) = &self.layer3 {
@@ -1571,6 +1580,7 @@ impl PacketFilter {
     }
 }
 
+/// Solicited-node multicast MAC.
 pub(crate) fn ipv6_solicited_node_multicast_mac(ip: Ipv6Addr) -> MacAddr {
     let ip_octets = ip.octets();
     // 33:33:FF:xx:xx:xx
@@ -1584,6 +1594,7 @@ pub(crate) fn ipv6_solicited_node_multicast_mac(ip: Ipv6Addr) -> MacAddr {
     )
 }
 
+/// All-Routers multicast MAC.
 pub(crate) fn ipv6_all_routers_multicast_mac() -> MacAddr {
     // 33:33:00:00:00:02
     MacAddr::new(0x33, 0x33, 0x00, 0x00, 0x00, 0x02)

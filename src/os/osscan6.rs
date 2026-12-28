@@ -613,7 +613,7 @@ fn send_seq_probes(
                     let spp = SendPacketParam {
                         dst_mac,
                         src_mac,
-                        eth_type: EtherTypes::Ipv6,
+                        ethernet_type: EtherTypes::Ipv6,
                         l3_payload: buff,
                         if_name: if_name.to_string(),
                         retransmit: 1,
@@ -797,7 +797,7 @@ fn send_ie_probes(
                     let spp = SendPacketParam {
                         dst_mac,
                         src_mac,
-                        eth_type: EtherTypes::Ipv6,
+                        ethernet_type: EtherTypes::Ipv6,
                         l3_payload: buff,
                         if_name: if_name.to_string(),
                         retransmit: 1,
@@ -932,7 +932,7 @@ fn send_nx_probes(
                     let spp = SendPacketParam {
                         dst_mac,
                         src_mac,
-                        eth_type: EtherTypes::Ipv6,
+                        ethernet_type: EtherTypes::Ipv6,
                         l3_payload: buff,
                         if_name: if_name.to_string(),
                         retransmit: 1,
@@ -1053,7 +1053,7 @@ fn send_u1_probe(
     let spp = SendPacketParam {
         dst_mac,
         src_mac,
-        eth_type: EtherTypes::Ipv6,
+        ethernet_type: EtherTypes::Ipv6,
         l3_payload: buff.clone(),
         if_name: if_name.to_string(),
         retransmit: 1,
@@ -1132,7 +1132,7 @@ fn send_tecn_probe(
     let spp = SendPacketParam {
         dst_mac,
         src_mac,
-        eth_type: EtherTypes::Ipv6,
+        ethernet_type: EtherTypes::Ipv6,
         l3_payload: buff.clone(),
         if_name: if_name.to_string(),
         retransmit: 1,
@@ -1295,7 +1295,7 @@ fn send_tx_probes(
                     let spp = SendPacketParam {
                         dst_mac,
                         src_mac,
-                        eth_type: EtherTypes::Ipv6,
+                        ethernet_type: EtherTypes::Ipv6,
                         l3_payload: buff.clone(),
                         if_name: if_name.to_string(),
                         retransmit: 1,
