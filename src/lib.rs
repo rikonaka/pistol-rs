@@ -589,7 +589,7 @@ impl PistolStream {
             let filter = filter.clone();
             let s = s.clone();
             thread::spawn(move || {
-                debug!("start fast receiver for if_name: {}", iname);
+                debug!("start fast receiver for {}", iname);
                 let mut cap = match NetringCapture::builder().interface(&iname).build() {
                     Ok(cap) => cap,
                     Err(e) => {
@@ -674,7 +674,7 @@ impl PistolStream {
             let filter = filter.clone();
             let s = s.clone();
             thread::spawn(move || {
-                debug!("start receiver for if_name: {}", iname);
+                debug!("start receiver for {}", iname);
                 let mut cap = match Capture::new(&iname) {
                     Ok(cap) => cap,
                     Err(e) => {
@@ -2230,6 +2230,7 @@ impl Pistol {
             self.max_retries,
             self.send_rate,
         )?;
+        println!("len: {}", ping_targets.len());
         let mut ret = ping::tcp_syn_ping(
             ping_targets,
             &self.if_name,
@@ -4748,12 +4749,6 @@ OS:0accc0000%ST=1.0802%RT=1.0814)EXTRA(FL=12345)
         pistol.set_log_level("debug");
 
         let targets = XxpPingTarget::from_subnet("192.168.5.0/24", 22, None, None).unwrap();
-        // let targets = vec![XxpPingTarget::new(
-        //     IpAddr::V4(Ipv4Addr::new(192, 168, 5, 131)),
-        //     22,
-        //     None,
-        //     None,
-        // )];
         let ret = pistol.tcp_syn_ping(&targets).unwrap();
         println!("{}", ret.as_str(true));
     }

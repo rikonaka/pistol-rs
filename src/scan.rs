@@ -291,7 +291,7 @@ fn get_arp_scan_buff(
         _ => return Err(PistolError::AttackAddressNotMatch { addr: si }),
     };
 
-    debug!("use interface {} and src ipv4 {}", if_name, src_ipv4);
+    // debug!("use interface {} and src ipv4 {}", if_name, src_ipv4);
     // only send here
     let (arp_buff, filters) = build_arp_scan_buff(dst_ipv4, src_mac, src_ipv4)?;
 
@@ -361,7 +361,7 @@ pub(crate) fn ndp_ns_scan_raw(
 
     let dst_mac = ipv6_solicited_node_multicast_mac(dst_ipv6);
 
-    debug!("use interface {} and src ipv6 {}", &if_name, src_ipv6);
+    // debug!("use interface {} and src ipv6 {}", &if_name, src_ipv6);
     let (ndp_ns_buff, filters) = build_ndp_ns_scan_packet(dst_ipv6, src_mac, src_ipv6)?;
     let spp = SendPacketParam {
         dst_mac,
@@ -435,7 +435,7 @@ pub(crate) fn get_ndp_ns_scan_buff(
     };
     let dst_mac = ipv6_solicited_node_multicast_mac(dst_ipv6);
 
-    debug!("use interface {} and src ipv6 {}", interface.name, src_ipv6);
+    // debug!("use interface {} and src ipv6 {}", interface.name, src_ipv6);
     let (ndp_ns_buff, filters) = build_ndp_ns_scan_packet(dst_ipv6, src_mac, src_ipv6)?;
 
     let spp = SendPacketParam {
@@ -487,7 +487,7 @@ pub(crate) fn ndp_ra_scan_raw(
 
     let dst_mac = ipv6_all_routers_multicast_mac();
 
-    debug!("use interface {} and src ipv6 {}", &if_name, src_ipv6);
+    // debug!("use interface {} and src ipv6 {}", &if_name, src_ipv6);
     let (ndp_ra_buff, filters) = build_ndp_ra_scan_packet(src_mac, src_ipv6)?;
     let spp = SendPacketParam {
         dst_mac,
@@ -634,6 +634,9 @@ pub(crate) fn mac_scan(
     send_rate: SendRate,
 ) -> Result<MacScans, PistolError> {
     let mut stream = PistolStream::new();
+    #[cfg(target_os = "linux")]
+    stream.init_fast(None, if_name)?;
+    #[cfg(not(target_os = "linux"))]
     stream.init(
         Some(String::from(
             "(arp and arp[6:2] = 2) or (icmp6 and ip6[40] = 136)",
@@ -672,12 +675,12 @@ pub(crate) fn mac_scan(
                 let dst_addr = state.dst_addr;
                 match dst_addr {
                     IpAddr::V4(dst_ipv4) => {
-                        debug!(
-                            "arp scan packets to {}: #{}/{}",
-                            dst_ipv4,
-                            state.retries + 1,
-                            max_retries
-                        );
+                        // debug!(
+                        //     "arp scan packets to {}: #{}/{}",
+                        //     dst_ipv4,
+                        //     state.retries + 1,
+                        //     max_retries
+                        // );
                         let (spp, filters) = get_arp_scan_buff(
                             dst_ipv4,
                             state.src_addr,
@@ -685,7 +688,9 @@ pub(crate) fn mac_scan(
                             &neigh_cache,
                         )?;
                         all_filters.extend(filters);
-
+                        #[cfg(target_os = "linux")]
+                        stream.send_packet_fast(spp)?;
+                        #[cfg(not(target_os = "linux"))]
                         stream.send_packet(spp)?;
 
                         state.data_recved = false;
@@ -708,6 +713,9 @@ pub(crate) fn mac_scan(
                             &route_cache,
                         )?;
                         all_filters.extend(filters);
+                        #[cfg(target_os = "linux")]
+                        stream.send_packet_fast(spp)?;
+                        #[cfg(not(target_os = "linux"))]
                         stream.send_packet(spp)?;
 
                         state.data_recved = false;
