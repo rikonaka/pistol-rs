@@ -634,6 +634,7 @@ fn ping(
 
         let response = stream.recv_packet(timeout)?;
         let response_len = response.len();
+        debug!("response get {}", response_len);
 
         let mut filter_l4_hm: HashMap<u64, Vec<Arc<PacketFilter>>> = HashMap::new();
         for f in &all_filters {

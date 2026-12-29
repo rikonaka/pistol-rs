@@ -583,6 +583,8 @@ impl PistolStream {
             vec![if_name.to_string()]
         };
 
+        println!("{:?}", listen_ifs);
+
         for iname in listen_ifs {
             interface_count += 1;
             let sender = sender.clone();
@@ -627,8 +629,10 @@ impl PistolStream {
                     if pa.len() > 0 {
                         // debug!("sending recved packet from {}", iname);
                         if let Err(e) = sender.send(pa) {
-                            // timeout will drop sender
-                            error!("send packet to {} error: {}", iname, e);
+                            debug!("{} sending packet to a dead fast receiver: {}", iname, e);
+                            debug!("drop sender now");
+                            // drop it now
+                            break;
                         }
                     }
                 }
@@ -636,11 +640,12 @@ impl PistolStream {
         }
 
         let mut all_ready = true;
-        for _ in 0..interface_count {
+        for _i in 0..interface_count {
             if let Err(e) = r.recv() {
                 all_ready = false;
                 error!("receive ready signal error: {}", e);
             }
+            // debug!("recv {}", i + 1);
         }
 
         if all_ready {
@@ -713,8 +718,10 @@ impl PistolStream {
 
                             if pa.len() > 0 {
                                 if let Err(e) = sender.send(pa) {
-                                    // timeout will drop sender
-                                    error!("send packet to {} error: {}", iname, e);
+                                    debug!("{} sending packet to a dead receiver: {}", iname, e);
+                                    debug!("drop sender now");
+                                    // drop it now
+                                    break;
                                 }
                             }
                         }
@@ -801,7 +808,10 @@ impl PistolStream {
                             Ok(packet) => {
                                 recved_packets.extend_from_slice(&packet);
                             }
-                            Err(_e) => break,
+                            Err(e) => {
+                                debug!("receiver error: {}", e);
+                                break;
+                            }
                         }
                     } else {
                         break;

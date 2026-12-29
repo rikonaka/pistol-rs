@@ -732,6 +732,22 @@ pub(crate) fn mac_scan(
         }
 
         let response = stream.recv_packet(timeout)?;
+
+        let mut filter_l2_hm: HashMap<u64, Vec<Arc<PacketFilter>>> = HashMap::new();
+        for f in &all_filters {
+            // include tcp, udp and icmp(icmpv6)
+            let l2_key = f.gen_l2_hash();
+            match filter_l2_hm.get_mut(&l2_key) {
+                Some(value) => {
+                    value.push(f.clone());
+                }
+                None => {
+                    let value = vec![f.clone()];
+                    filter_l2_hm.insert(l2_key, value);
+                }
+            }
+        }
+
         for r in &response {
             for f in &all_filters {
                 if f.check_fast(r) {
